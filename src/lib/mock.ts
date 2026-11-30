@@ -1,0 +1,171 @@
+import type { ClipboardApi, ClipEntry, ImageEntry, TextEntry } from "./types";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+let lastId = 0;
+const listeners = new Set<(entry: ClipEntry) => void>();
+
+function text(value: string, sourceApp: string, sourceBundleId: string, ago: number): TextEntry {
+  lastId += 1;
+  return {
+    id: lastId,
+    kind: "text",
+    text: value,
+    sourceApp,
+    sourceBundleId,
+    capturedAt: Date.now() - ago,
+  };
+}
+
+type ShotLayout = "doc" | "chart" | "chat";
+
+function shot(
+  width: number,
+  height: number,
+  hue: number,
+  layout: ShotLayout,
+  sourceApp: string,
+  sourceBundleId: string,
+  ago: number,
+): ImageEntry {
+  lastId += 1;
+  return {
+    id: lastId,
+    kind: "image",
+    path: fakeScreenshot(width, height, hue, layout),
+    width,
+    height,
+    bytes: Math.round(width * height * 0.9),
+    sourceApp,
+    sourceBundleId,
+    capturedAt: Date.now() - ago,
+  };
+}
+
+/** A small drawn "screenshot" so the image grid has something to show. */
+function fakeScreenshot(w: number, h: number, hue: number, layout: ShotLayout): string {
+  const bar = Math.round(h * 0.09);
+  const pad = Math.round(w * 0.06);
+  const body = h - bar;
+  const block = (x: number, y: number, bw: number, bh: number, fill: string, r = 6) =>
+    `<rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="${r}" fill="${fill}"/>`;
+
+  let content = "";
+  if (layout === "doc") {
+    content += block(pad, bar + pad, w * 0.45, body * 0.09, `hsl(${hue} 30% 25%)`);
+    for (let i = 0; i < 6; i += 1) {
+      const width = w - pad * 2 - (i % 3) * w * 0.12;
+      content += block(pad, bar + pad * 2.4 + i * body * 0.1, width, body * 0.04, `hsl(${hue} 15% 82%)`, 3);
+    }
+  } else if (layout === "chart") {
+    const bars = [0.35, 0.6, 0.45, 0.8, 0.55, 0.9, 0.7];
+    const slot = (w - pad * 2) / bars.length;
+    bars.forEach((v, i) => {
+      const bh = (body - pad * 2) * v;
+      content += block(pad + i * slot + slot * 0.18, h - pad - bh, slot * 0.64, bh, `hsl(${hue} 70% ${45 + i * 4}%)`, 4);
+    });
+  } else {
+    const bubbles = [
+      [pad, 0.55, 0.12],
+      [w * 0.38, 0.5, 0.3],
+      [pad, 0.62, 0.48],
+      [w * 0.3, 0.6, 0.66],
+    ] as const;
+    bubbles.forEach(([x, bw, y], i) => {
+      const fill = i % 2 ? `hsl(${hue} 70% 55%)` : `hsl(${hue} 20% 88%)`;
+      content += block(x, bar + body * y, w * bw, body * 0.13, fill, 14);
+    });
+  }
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+    <rect width="${w}" height="${h}" rx="10" fill="hsl(${hue} 25% 97%)"/>
+    <rect width="${w}" height="${bar}" rx="10" fill="hsl(${hue} 15% 90%)"/>
+    <rect y="${bar - 10}" width="${w}" height="10" fill="hsl(${hue} 15% 90%)"/>
+    <circle cx="${bar * 0.6}" cy="${bar / 2}" r="${bar * 0.16}" fill="#ff5f57"/>
+    <circle cx="${bar * 1.1}" cy="${bar / 2}" r="${bar * 0.16}" fill="#febc2e"/>
+    <circle cx="${bar * 1.6}" cy="${bar / 2}" r="${bar * 0.16}" fill="#28c840"/>
+    ${content}
+  </svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+let entries: ClipEntry[] = [
+  text("https://tauri.app/develop/calling-rust/", "Arc", "company.thebrowser.Browser", 20_000),
+  text("pnpm tauri dev", "Terminal", "com.apple.Terminal", 3 * MINUTE),
+  shot(1440, 900, 24, "doc", "Capture d'écran", "com.apple.screencaptureui", 6 * MINUTE),
+  text(
+    "Réunion déplacée à jeudi 14h, salle Bergson. Pense à reprendre le compte-rendu de la dernière fois et les chiffres du panel.",
+    "Mail",
+    "com.apple.mail",
+    12 * MINUTE,
+  ),
+  text(
+    `fn classify(types: &[&str]) -> Decision {
+    if types.contains(&OWN_COPY) {
+        return Decision::Ignore(IgnoreReason::OwnCopy);
+    }
+    Decision::Text
+}`,
+    "Visual Studio Code",
+    "com.microsoft.VSCode",
+    34 * MINUTE,
+  ),
+  shot(1200, 760, 210, "chart", "Figma", "com.figma.Desktop", 50 * MINUTE),
+  text("12 rue des Écoles, 75005 Paris", "Plans", "com.apple.Maps", 1.5 * HOUR),
+  shot(900, 1100, 150, "chat", "Capture d'écran", "com.apple.screencaptureui", 2 * HOUR),
+  text('{ "id": 42, "kind": "text", "sourceApp": "Notes" }', "Safari", "com.apple.Safari", 3 * HOUR),
+  text(
+    `git commit -m "feat: capture le texte et les images du presse-papier"`,
+    "Terminal",
+    "com.apple.Terminal",
+    5 * HOUR,
+  ),
+  shot(1600, 1000, 330, "doc", "Aperçu", "com.apple.Preview", 26 * HOUR),
+  text(
+    "Les abajoues sont des poches extensibles situées dans les joues de certains rongeurs. Le hamster y transporte sa nourriture jusqu'à son terrier, où il la stocke pour l'hiver.",
+    "Safari",
+    "com.apple.Safari",
+    30 * HOUR,
+  ),
+];
+
+function emit(entry: ClipEntry) {
+  listeners.forEach((listener) => listener(entry));
+}
+
+export const mockClipboard: ClipboardApi = {
+  async getHistory() {
+    return entries.map((entry) => ({ ...entry }));
+  },
+  async onCaptured(handler) {
+    listeners.add(handler);
+    installDemoHelper();
+    return () => {
+      listeners.delete(handler);
+    };
+  },
+  async copyEntry(id, _paste) {
+    const entry = entries.find((e) => e.id === id);
+    if (!entry) throw new Error(`no clipboard entry #${id}`);
+    const touched = { ...entry, capturedAt: Date.now() };
+    entries = [touched, ...entries.filter((e) => e.id !== id)];
+    emit(touched);
+  },
+  imageSrc: (entry) => entry.path,
+};
+
+declare global {
+  interface Window {
+    /** Demo only: simulates a new copy, from the browser console. */
+    abajoueCapture?: (value?: string) => void;
+  }
+}
+
+function installDemoHelper() {
+  window.abajoueCapture = (value = "Nouvelle copie de démo") => {
+    const entry = text(value, "Notes", "com.apple.Notes", 0);
+    entries = [entry, ...entries];
+    emit(entry);
+  };
+}

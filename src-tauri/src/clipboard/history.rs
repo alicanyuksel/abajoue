@@ -128,6 +128,21 @@ impl History {
         Ok(entry)
     }
 
+    pub fn get(&self, id: u64) -> Option<ClipEntry> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.entries.iter().find(|e| e.id == id).cloned()
+    }
+
+    /// Moves an entry back on top, as when it is copied again.
+    pub fn touch(&self, id: u64) -> Option<ClipEntry> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let pos = inner.entries.iter().position(|e| e.id == id)?;
+        let mut entry = inner.entries.remove(pos)?;
+        entry.captured_at = now_ms();
+        inner.entries.push_front(entry.clone());
+        Some(entry)
+    }
+
     /// Newest first.
     pub fn list(&self) -> Vec<ClipEntry> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -212,6 +227,21 @@ mod tests {
         assert_eq!(again.id, first.id);
         let ids: Vec<_> = history.list().iter().map(|e| e.id).collect();
         assert_eq!(ids, [first.id, first.id + 1]);
+    }
+
+    #[test]
+    fn touch_moves_entry_to_top_and_keeps_its_source() {
+        let history = History::new(temp_images_dir("touch")).unwrap();
+        let first = history.record(text("a")).unwrap();
+        history.record(text("b")).unwrap();
+
+        let touched = history.touch(first.id).unwrap();
+
+        assert_eq!(touched.source_bundle_id.as_deref(), Some("com.apple.Notes"));
+        assert!(touched.captured_at >= first.captured_at);
+        assert_eq!(history.list()[0].id, first.id);
+        assert!(history.touch(999).is_none());
+        assert_eq!(history.get(first.id).unwrap().id, first.id);
     }
 
     #[test]
