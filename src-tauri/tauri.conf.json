@@ -13,12 +13,23 @@
     "windows": [
       {
         "title": "Abajoue",
-        "width": 800,
-        "height": 600
+        "width": 440,
+        "height": 640,
+        "minWidth": 360,
+        "minHeight": 420,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "visible": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPCACHE/images/**"
+        ]
+      }
     }
   },
   "bundle": {

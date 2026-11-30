@@ -1,51 +1,241 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
-import "./App.css";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+import { CheekTabs } from "./components/CheekTabs";
+import { EmptyState } from "./components/EmptyState";
+import { HamsterMark } from "./components/HamsterMark";
+import { ImageList } from "./components/ImageList";
+import { SearchField } from "./components/SearchField";
+import { TextList } from "./components/TextList";
+import { Toast, type ToastMessage } from "./components/Toast";
+import { useClipboardHistory } from "./hooks/useClipboardHistory";
+import { useNow } from "./hooks/useNow";
+import { clipboard } from "./lib/clipboard";
+import { matches, searchPattern } from "./lib/format";
+import { hidePopup, onPopupShown } from "./lib/popup";
+import { type Cheek, type ClipEntry, isImage, isText } from "./lib/types";
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
-  }
+const TOAST_MS = 1600;
+
+export default function App() {
+  const { entries, loaded, error, fresh } = useClipboardHistory();
+  const [cheek, setCheek] = useState<Cheek>("text");
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(0);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const now = useNow(30_000);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const pouchRef = useRef<HTMLElement>(null);
+
+  const texts = useMemo(() => entries.filter(isText), [entries]);
+  const images = useMemo(() => entries.filter(isImage), [entries]);
+
+  const pattern = useMemo(() => searchPattern(query), [query]);
+  const visibleTexts = useMemo(
+    () => texts.filter((e) => matches(e.text, pattern) || matches(e.sourceApp, pattern)),
+    [texts, pattern],
+  );
+  const visibleImages = useMemo(
+    () =>
+      images.filter(
+        (e) =>
+          matches(e.sourceApp, pattern) || matches(`${e.width}×${e.height} ${e.width}x${e.height}`, pattern),
+      ),
+    [images, pattern],
+  );
+  const visible: ClipEntry[] = cheek === "text" ? visibleTexts : visibleImages;
+  const current = visible[Math.min(selected, visible.length - 1)];
+
+  // A new search or another cheek starts again from the top.
+  useEffect(() => setSelected(0), [cheek, query]);
+
+  // A new copy lands on top: follow it, like Maccy.
+  useEffect(() => {
+    if (fresh) setSelected(0);
+  }, [fresh]);
+
+  useEffect(() => {
+    pouchRef.current
+      ?.querySelector('[aria-selected="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [selected, cheek, visible.length]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), TOAST_MS);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const showToast = useCallback((text: string, tone: ToastMessage["tone"] = "info") => {
+    setToast({ key: Date.now(), text, tone });
+  }, []);
+
+  /** Pastes into the previous app, or only copies when `paste` is false (⌥). */
+  const pick = useCallback(
+    async (entry: ClipEntry, paste: boolean) => {
+      try {
+        await clipboard.copyEntry(entry.id, paste);
+        const what = entry.kind === "text" ? "Texte" : "Capture";
+        showToast(paste ? `${what} collé${entry.kind === "text" ? "" : "e"}` : `${what} copié${entry.kind === "text" ? "" : "e"}`);
+      } catch (err) {
+        showToast(`Impossible de copier : ${String(err)}`, "error");
+      }
+      searchRef.current?.focus();
+    },
+    [showToast],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      const last = visible.length - 1;
+      const move = (delta: number) => {
+        event.preventDefault();
+        setSelected((index) => Math.max(0, Math.min(last, Math.min(index, last) + delta)));
+      };
+      const switchTo = (next: Cheek) => {
+        event.preventDefault();
+        setCheek(next);
+      };
+      // With an empty search ← → switch cheeks; once something is typed they
+      // move the caret again, and Tab still switches.
+      const arrowsSwitch = query === "";
+
+      if (event.key === "Tab") {
+        switchTo(cheek === "text" ? "image" : "text");
+      } else if (event.key === "ArrowLeft" && arrowsSwitch) {
+        switchTo("text");
+      } else if (event.key === "ArrowRight" && arrowsSwitch) {
+        switchTo("image");
+      } else if (event.key === "ArrowDown") {
+        move(1);
+      } else if (event.key === "ArrowUp") {
+        move(-1);
+      } else if (event.key === "Enter" && current) {
+        event.preventDefault();
+        void pick(current, !event.altKey);
+      } else if (event.metaKey && /^Digit[1-9]$/.test(event.code)) {
+        // `code`, not `key`: ⌥ changes the character typed, not the key.
+        const entry = visible[Number(event.code.slice(-1)) - 1];
+        if (entry) {
+          event.preventDefault();
+          void pick(entry, !event.altKey);
+        }
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        if (query) setQuery("");
+        else void hidePopup();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [visible, current, cheek, query, pick]);
+
+  // Typing always goes to the search, even after a click elsewhere.
+  useEffect(() => {
+    const refocus = () => searchRef.current?.focus();
+    window.addEventListener("focus", refocus);
+    return () => window.removeEventListener("focus", refocus);
+  }, []);
+
+  // Each ⇧⌘C opens a clean popup: empty search, latest copy selected.
+  useEffect(() => {
+    let active = true;
+    let stop: (() => void) | undefined;
+    onPopupShown(() => {
+      setQuery("");
+      setSelected(0);
+      searchRef.current?.focus();
+    }).then((unlisten) => {
+      if (active) stop = unlisten;
+      else unlisten();
+    });
+    return () => {
+      active = false;
+      stop?.();
+    };
+  }, []);
+
+  const selectedIndex = current ? visible.indexOf(current) : -1;
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
+    <div className="app">
+      <header className="titlebar" data-tauri-drag-region>
+        <div className="wordmark">
+          <HamsterMark puffKey={fresh ? `${fresh.id}:${fresh.capturedAt}` : undefined} />
+          <h1>abajoue</h1>
+        </div>
+        <span className="stock">{entries.length} en réserve</span>
+      </header>
 
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
+      <CheekTabs
+        value={cheek}
+        counts={{ text: texts.length, image: images.length }}
+        onChange={(next) => {
+          setCheek(next);
+          searchRef.current?.focus();
         }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
+      />
+
+      <SearchField
+        value={query}
+        cheek={cheek}
+        activeId={current ? `entry-${current.id}` : undefined}
+        inputRef={searchRef}
+        onChange={setQuery}
+      />
+
+      <main className="pouch" ref={pouchRef}>
+        {error ? (
+          <div className="empty" id="pouch">
+            <h2>Oups.</h2>
+            <p>L'historique n'a pas pu être chargé : {error}</p>
+          </div>
+        ) : !loaded ? null : visible.length === 0 ? (
+          <EmptyState cheek={cheek} query={query} />
+        ) : cheek === "text" ? (
+          <TextList
+            entries={visibleTexts}
+            pattern={pattern}
+            selected={selectedIndex}
+            fresh={fresh}
+            now={now}
+            onHover={setSelected}
+            onPick={pick}
+          />
+        ) : (
+          <ImageList
+            entries={visibleImages}
+            selected={selectedIndex}
+            fresh={fresh}
+            now={now}
+            onHover={setSelected}
+            onPick={pick}
+          />
+        )}
+      </main>
+
+      <footer className="hints">
+        <span>
+          <kbd>↑</kbd>
+          <kbd>↓</kbd> choisir
+        </span>
+        <span>
+          <kbd>↵</kbd> coller
+        </span>
+        <span>
+          <kbd>⌥</kbd>
+          <kbd>↵</kbd> copier
+        </span>
+        <span>
+          <kbd>←</kbd>
+          <kbd>→</kbd> joue
+        </span>
+        <span>
+          <kbd>esc</kbd> fermer
+        </span>
+      </footer>
+
+      <Toast toast={toast} />
+    </div>
   );
 }
-
-export default App;

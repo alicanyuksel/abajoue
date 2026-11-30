@@ -12,6 +12,10 @@ pub const TIFF: &str = "public.tiff";
 /// file name as text, so this must be checked before images and text.
 pub const FILE_URL: &str = "public.file-url";
 
+/// Added by Abajoue when it puts an entry back on the clipboard, so the
+/// watcher does not capture it a second time.
+pub const OWN_COPY: &str = "app.abajoue.own-copy";
+
 /// Markers from the nspasteboard.org convention. Password managers set them
 /// so that clipboard managers never store what they copy.
 pub const IGNORED_MARKERS: [&str; 3] = [
@@ -32,6 +36,8 @@ pub enum Decision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IgnoreReason {
+    /// Put there by Abajoue itself.
+    OwnCopy,
     /// Marked concealed / transient / auto-generated (passwords, etc.).
     Marked,
     /// Copied files: not supported yet.
@@ -45,6 +51,9 @@ pub enum IgnoreReason {
 pub fn classify<S: AsRef<str>>(types: &[S]) -> Decision {
     let has = |wanted: &str| types.iter().any(|t| t.as_ref() == wanted);
 
+    if has(OWN_COPY) {
+        return Decision::Ignore(IgnoreReason::OwnCopy);
+    }
     if IGNORED_MARKERS.iter().any(|marker| has(marker)) {
         return Decision::Ignore(IgnoreReason::Marked);
     }
@@ -95,6 +104,18 @@ mod tests {
                 Decision::Ignore(IgnoreReason::Marked)
             );
         }
+    }
+
+    #[test]
+    fn own_copies_are_ignored() {
+        assert_eq!(
+            classify(&[TEXT, OWN_COPY]),
+            Decision::Ignore(IgnoreReason::OwnCopy)
+        );
+        assert_eq!(
+            classify(&[PNG, TIFF, OWN_COPY]),
+            Decision::Ignore(IgnoreReason::OwnCopy)
+        );
     }
 
     #[test]

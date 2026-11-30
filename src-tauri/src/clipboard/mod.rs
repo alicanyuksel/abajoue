@@ -80,6 +80,31 @@ pub fn spawn_watcher(_app: tauri::AppHandle) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Puts a history entry back on the clipboard and moves it on top. The UI is
+/// told through [`CAPTURED_EVENT`], like for a new copy.
+#[cfg(target_os = "macos")]
+pub fn copy_entry(app: &tauri::AppHandle, id: u64) -> Result<(), String> {
+    use tauri::{Emitter, Manager};
+
+    let history = app.state::<History>();
+    let entry = history
+        .get(id)
+        .ok_or_else(|| format!("no clipboard entry #{id}"))?;
+    macos::write(&entry.content)?;
+
+    if let Some(entry) = history.touch(id) {
+        log::info!("copied back {} #{id}", describe(&entry));
+        app.emit(CAPTURED_EVENT, &entry)
+            .map_err(|err| format!("could not send {CAPTURED_EVENT}: {err}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn copy_entry(_app: &tauri::AppHandle, _id: u64) -> Result<(), String> {
+    Err("copying back is only implemented on macOS".to_owned())
+}
+
 #[cfg(target_os = "macos")]
 fn describe(entry: &ClipEntry) -> String {
     match &entry.content {
