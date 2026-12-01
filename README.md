@@ -36,7 +36,7 @@ Abajoue remembers everything you copy. Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>C<
   - is marked concealed, transient or auto-generated (the [nspasteboard.org](http://nspasteboard.org) convention, plus the older markers Maccy also honors);
   - comes from an ignored app: NordPass, Passwords, Keychain Access, 1Password, Bitwarden, KeePassXC, Proton Pass and Enpass out of the box, and you can add or remove apps in the settings;
   - holds an API key, a token or a private key anywhere in its text: Anthropic, OpenAI, Google/Gemini, GitHub, GitLab, AWS, Stripe, Slack, Hugging Face, Groq, xAI, npm, SendGrid, PEM and OpenSSH private keys, JWTs, and URLs with a password in them.
-- **Locked behind Touch ID.** The history only shows after Touch ID (or your Mac password). It stays open for 10 minutes by default, then asks again. It locks at once when the screen locks or the Mac goes to sleep. In the settings, choose every opening, 5, 10 or 15 minutes, or turn it off. Copies are still saved while it is locked.
+- **Encrypted, and opened by your finger.** Everything Abajoue stores is encrypted with a key that lives in your Mac's Secure Enclave and never leaves it. Only Touch ID (or your Mac password) can open the history. It then stays open for 10 minutes by default and locks at once when the screen locks or the Mac goes to sleep. In the settings, choose every opening, 5, 10 or 15 minutes. Copies are still saved, encrypted, while it is locked.
 - **Sensible about mixed copies.** When a copy holds both text and an image (Excel, for example), the text wins. Files copied in Finder are ignored for now.
 - **Light and dark.** Follows macOS.
 
@@ -83,18 +83,29 @@ Tip: to start Abajoue at login, add it under **System Settings › General › L
 
 Everything stays on your Mac. Abajoue has no networking code, no analytics and no telemetry.
 
-- **Where the history lives.** In `~/Library/Application Support/com.alicanyuksel.abajoue/`: a SQLite database (`history.sqlite3`) for the texts, and an `images/` folder for the captures, as PNG files. Only your user account can open that folder.
+- **Where the history lives.** In `~/Library/Application Support/com.alicanyuksel.abajoue/`: a SQLite database (`history.sqlite3`) and an `images/` folder, both encrypted (see below). Only your user account can open that folder.
 - **How long.** Each copy is deleted once you have not used it for the chosen period (1 week by default, at most), and there are never more than 200. Deleted entries are overwritten in the database, not just unlinked, and the file shrinks back.
 - **Clearing it.** **Vider l'historique…** in the settings or in the menu bar menu deletes every entry and every capture file. What is on the clipboard right now stays there.
 - **What is never stored.**
   - Copies that password managers mark as concealed or transient.
   - Anything copied while an ignored app is in front: its content is not even read.
   - Any text that holds a recognized API key, token or private key: the whole copy is dropped. Each time Abajoue starts, it also removes such entries left by earlier versions.
-- **Who can look.** With the Touch ID lock on, which is the default, the history and the settings stay closed until you authenticate. The lock is enforced by the Rust side, not only by the window: while locked, nothing from the history is sent to the interface.
+- **Who can look.** The history and the settings stay closed until you authenticate. The lock is enforced by the Rust side, not only by the window: while locked, nothing from the history is sent to the interface, and captures are refused.
 - **Backups.** The history folder is excluded from Time Machine, so a copy does not outlive its deletion in an old backup.
 - **Logs.** They only mention the kind of content, its size and the source app, never the content itself. For an ignored copy, they give the reason (such as `Secret(Anthropic API key)`) and the app, never the content.
 
-The database is not encrypted by Abajoue: like the rest of your files, it is protected by your macOS account and by FileVault if it is on. Touch ID guards the window, not the files on disk.
+### Encryption
+
+Copying the files gets nobody anything: no text, no image, no app name can be read from them.
+
+- **The key never leaves the chip.** Abajoue creates a P-256 key in the Secure Enclave, usable only on this Mac and only after Touch ID or your Mac password. The database holds a handle that only this Mac's Secure Enclave can use, never the key itself.
+- **Capture needs no Touch ID.** A copy made while the history is locked is encrypted to the key's public half, which can lock but not unlock.
+- **One Touch ID opens everything.** Unlocking unwraps a *history key* (AES-256) through the Secure Enclave. It stays in memory, and only there, while the history is open, and it is erased when it locks.
+- **Each entry has its own key.** The text, the source app, the image size and the PNG are sealed with AES-256-GCM under that entry's key. The entry's key is wrapped either for the Secure Enclave (captured while locked) or under the history key (captured while open, or re-wrapped at the next unlock).
+- **Little is left in clear.** Only the kind of entry, its date, an image's size on disk and a keyed hash used to spot duplicates. The hash cannot be checked without the history key.
+- **A program cannot use the key behind your back.** Without a Touch ID prompt, the Secure Enclave refuses. Another program can only *ask*, with a prompt in its own name: if Touch ID pops up when you did not open Abajoue, cancel it.
+
+What this does not cover: a program running in your session can still read the clipboard as you copy, like for any clipboard manager. While the history is open, its entries are in Abajoue's memory, which macOS keeps away from other apps (hardened runtime). FileVault remains the way to protect the rest of your disk.
 
 ## Known limitations
 
@@ -106,11 +117,12 @@ Abajoue is young. Here is what it does not do yet.
 - **Accessibility must be granted again after each rebuild** of an unsigned app. If `↵` stops pasting, remove Abajoue from the Accessibility list and add it again.
 - **Text and images only.** No files and no rich text: texts come back as plain text.
 - **Secret detection knows formats, not passwords.** API keys and tokens are recognized by their shape. A plain password copied from a website is not, unless its app is ignored or marks the copy. A copy from a password manager's browser extension comes from the browser, so it relies on the extension's marker. Example URLs such as `postgres://user:pass@host` count as secrets.
+- **The history belongs to this Mac.** Its key lives in this Mac's Secure Enclave: on another Mac, after a restore, or if the chip is reset, the history can no longer be read. Abajoue then offers to start over with an empty one.
 - **Few settings.** The shortcut is fixed to `⇧⌘C`, and the interface is in French.
 
 ## Development
 
-Prerequisites: macOS, [Rust](https://rustup.rs) via rustup (a recent stable, 1.88 or newer), Node and [pnpm](https://pnpm.io).
+Prerequisites: macOS 13 or newer, Xcode (the Swift toolchain builds the Secure Enclave bridge), [Rust](https://rustup.rs) via rustup (a recent stable, 1.88 or newer), Node and [pnpm](https://pnpm.io).
 
 ```bash
 pnpm install
@@ -124,8 +136,8 @@ pnpm tauri build   # bundle it, output in src-tauri/target/release/bundle/
 
 ```bash
 cd src-tauri
-cargo test                 # classification rules, SQLite history, window placement
-cargo test -- --ignored    # clipboard round-trip tests: they overwrite the system clipboard
+cargo test                 # classification, encryption, SQLite history, lock (with a software stand-in for the Secure Enclave)
+cargo test -- --ignored    # clipboard round trips (they overwrite the system clipboard) and the real Secure Enclave (Touch ID prompts)
 ```
 
 ### Releases
@@ -152,7 +164,10 @@ pnpm tauri icon assets/brand/app-icon-1024.png
 ```text
 src-tauri/src/
   lib.rs                app setup, Tauri commands, window events
-  lock.rs               Touch ID lock: delay, LocalAuthentication prompt, relock on screen lock and sleep
+  lock.rs               Touch ID lock: delay, unlock through the Secure Enclave, relock on screen lock and sleep
+  crypto.rs             ECIES, AES-256-GCM, HKDF and the keyed hash: what is encrypted with which key
+  enclave.rs            the Secure Enclave behind a trait (the real chip, or a software key for tests)
+  images.rs             abajoue-image:// scheme: decrypts captures in memory, refuses while locked
   backup.rs             keeps the history folder out of Time Machine
   popup.rs              ⇧⌘C shortcut, popup placement at the cursor, floating-window behavior
   paste.rs              Accessibility check, refocus the previous app, simulated ⌘V
@@ -162,12 +177,13 @@ src-tauri/src/
     macos.rs            NSPasteboard reading and writing (text, PNG, TIFF to PNG)
     classify.rs         what to keep or ignore, from the pasteboard types alone
     secrets.rs          API keys, tokens and private keys to drop
-    history.rs          SQLite history: dedupe, expiry, 200-entry limit, ignored apps, PNG files on disk
+    history.rs          encrypted SQLite history: dedupe, expiry, 200-entry limit, ignored apps, migrations
 src/
   App.tsx               tabs, search and keyboard handling
   components/           CheekTabs, SearchField, TextList, ImageList, SettingsPanel, LockScreen, Toast, ...
   hooks/                useClipboardHistory (loads the history, follows capture events), useLock
   lib/                  search and formatting helpers, Tauri bridge, demo data, types
+src-tauri/swift/          Swift package: the two calls that need the Secure Enclave (create a key, key agreement behind Touch ID)
 scripts/brand-assets.swift   builds the icons from assets/brand/
 scripts/release.mjs          next version, build number and release notes, from git
 .github/workflows/release.yml  push to main → tested, built and published release
