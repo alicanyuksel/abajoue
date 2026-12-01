@@ -1,6 +1,13 @@
 //! Touch ID lock: the history only opens after the user authenticates with
-//! Touch ID (or, as macOS offers when it fails, the Mac password or an Apple
-//! Watch). Capture keeps running while locked.
+//! Touch ID (or, as macOS offers when it fails, the Mac password). Capture
+//! keeps running while locked.
+//!
+//! The lock is not a flag in front of readable data: what is on disk is
+//! encrypted, and its key lives in the Secure Enclave, which only gives it up
+//! after the authentication. Unlocking is that operation (see
+//! `History::unlock`); locking is forgetting the key it returned, which
+//! [`Lock`] does through the shared [`KeyRing`] each time it locks, whatever
+//! the reason.
 //!
 //! Rust is the source of truth: while locked, the commands that expose the
 //! history or the settings fail with [`LOCKED_ERROR`], and the watcher does
@@ -9,7 +16,7 @@
 //! `Shown` event.
 //!
 //! State machine (see [`Lock`]):
-//! - at launch the history is locked (unless the lock is off);
+//! - at launch the history is locked;
 //! - a successful authentication opens it, and the clock starts then (it does
 //!   not slide with use);
 //! - it locks again when the popup opens after the delay ran out (a popup that
@@ -24,7 +31,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Serialize, Serializer};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::clipboard::History;
+use crate::clipboard::{self, History, HistoryError, KeyRing};
+use crate::enclave::{EnclaveError, la_error};
 use crate::popup;
 
 /// Sent to the frontend whenever the history locks or unlocks. The payload is
@@ -35,9 +43,12 @@ pub const CHANGED_EVENT: &str = "lock:changed";
 /// it apart by this exact text (`LOCKED_ERROR` in src/lib/types.ts).
 pub const LOCKED_ERROR: &str = "locked";
 
+/// What `unlock` returns when the Secure Enclave key cannot be used any more:
+/// the frontend then offers to start over (`KEY_LOST_ERROR` in src/lib/types.ts).
+pub const KEY_LOST_ERROR: &str = "key-lost";
+
 /// Shown by macOS after the app name: « Abajoue » essaie de déverrouiller
 /// l'historique du presse-papier. Keep it a verb phrase starting with a consonant.
-#[cfg(target_os = "macos")]
 const REASON: &str = "déverrouiller l'historique du presse-papier";
 
 /// A prompt that just closed can still be followed by the popup losing the
@@ -47,11 +58,10 @@ const PROMPT_GRACE: Duration = Duration::from_millis(400);
 /// How often the watchdog looks for an expired delay while the popup is hidden.
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 
-/// When the history locks by itself, chosen in the settings.
+/// When the history locks by itself, chosen in the settings. There is no
+/// "never": nothing on disk can be read without Touch ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockAfter {
-    /// Never asks.
-    Off,
     /// Asks every time the popup opens.
     Always,
     /// Stays open this many minutes after an authentication.
@@ -62,19 +72,12 @@ pub enum LockAfter {
 
 impl LockAfter {
     /// What the settings offer, in the order they are shown.
-    pub const CHOICES: [Self; 5] = [
-        Self::Off,
-        Self::Always,
-        Self::Min5,
-        Self::Min10,
-        Self::Min15,
-    ];
+    pub const CHOICES: [Self; 4] = [Self::Always, Self::Min5, Self::Min10, Self::Min15];
     pub const DEFAULT: Self = Self::Min10;
 
     /// How the choice is stored in the database and sent to the frontend.
     pub const fn key(self) -> &'static str {
         match self {
-            Self::Off => "off",
             Self::Always => "always",
             Self::Min5 => "5min",
             Self::Min10 => "10min",
@@ -82,7 +85,8 @@ impl LockAfter {
         }
     }
 
-    /// Only the offered choices parse.
+    /// Only the offered choices parse: the "off" of the versions that had one
+    /// reads as the default.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::CHOICES.into_iter().find(|choice| choice.key() == key)
     }
@@ -90,7 +94,7 @@ impl LockAfter {
     /// How long an authentication keeps the history open, for the timed choices.
     fn window(self) -> Option<Duration> {
         let minutes = match self {
-            Self::Off | Self::Always => return None,
+            Self::Always => return None,
             Self::Min5 => 5,
             Self::Min10 => 10,
             Self::Min15 => 15,
@@ -100,11 +104,7 @@ impl LockAfter {
 
     /// Whether an authentication made `elapsed` ago still keeps the history open.
     fn still_open(self, elapsed: Duration) -> bool {
-        match self {
-            Self::Off => true,
-            Self::Always => false,
-            timed => timed.window().is_some_and(|window| elapsed < window),
-        }
+        self.window().is_some_and(|window| elapsed < window)
     }
 }
 
@@ -154,7 +154,7 @@ enum Begin {
     Started,
     /// Another prompt is already on screen: do not stack a second one.
     Busy,
-    /// The history is open already (or the lock is off).
+    /// The history is open already.
     Unneeded,
 }
 
@@ -162,6 +162,8 @@ struct Inner {
     policy: LockAfter,
     /// When the user last authenticated; `None` while locked.
     unlocked_at: Option<Stamp>,
+    /// Where the history key is while unlocked: emptied at each lock.
+    keys: KeyRing,
     /// A prompt is on screen.
     authenticating: bool,
     /// When the last prompt closed.
@@ -169,9 +171,14 @@ struct Inner {
 }
 
 impl Inner {
-    /// With the lock off, nothing is ever locked, whatever `unlocked_at` says.
     fn locked(&self) -> bool {
-        self.policy != LockAfter::Off && self.unlocked_at.is_none()
+        self.unlocked_at.is_none()
+    }
+
+    /// Every way of locking goes through here: the key is forgotten with it.
+    fn relock(&mut self) {
+        self.unlocked_at = None;
+        self.keys.clear();
     }
 }
 
@@ -182,12 +189,14 @@ pub struct Lock {
 }
 
 impl Lock {
-    /// Starts locked, as at launch.
-    pub fn new(policy: LockAfter) -> Self {
+    /// Starts locked, as at launch. `keys` is where the history keeps its key
+    /// (`History::keyring`).
+    pub fn new(policy: LockAfter, keys: KeyRing) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 policy,
                 unlocked_at: None,
+                keys,
                 authenticating: false,
                 prompt_closed: None,
             }),
@@ -206,10 +215,6 @@ impl Lock {
         (before != after).then_some(after)
     }
 
-    pub fn policy(&self) -> LockAfter {
-        self.inner().policy
-    }
-
     pub fn is_locked(&self) -> bool {
         self.inner().locked()
     }
@@ -223,16 +228,9 @@ impl Lock {
         }
     }
 
-    /// Applies a new choice from the settings. Turning the lock on from "off"
-    /// counts as an authentication: the history was open, and nothing was
-    /// asked until now.
-    pub fn set_policy(&self, policy: LockAfter, now: Stamp) -> Option<bool> {
-        self.change(|inner| {
-            if inner.policy == LockAfter::Off && policy != LockAfter::Off {
-                inner.unlocked_at = Some(now);
-            }
-            inner.policy = policy;
-        })
+    /// Applies a new choice from the settings, at the next check.
+    pub fn set_policy(&self, policy: LockAfter) {
+        self.inner().policy = policy;
     }
 
     /// Locks if the delay ran out. Checked when the popup opens (never while
@@ -242,27 +240,33 @@ impl Lock {
             if let Some(at) = inner.unlocked_at
                 && !inner.policy.still_open(now.since(at))
             {
-                inner.unlocked_at = None;
+                inner.relock();
             }
         })
     }
 
     pub fn lock_now(&self) -> Option<bool> {
-        self.change(|inner| inner.unlocked_at = None)
+        self.change(Inner::relock)
     }
 
     /// Under "every opening", closing the popup closes the history too.
     pub fn popup_hidden(&self) -> Option<bool> {
         self.change(|inner| {
             if inner.policy == LockAfter::Always {
-                inner.unlocked_at = None;
+                inner.relock();
             }
         })
     }
 
-    /// A successful authentication: the delay counts from `now`.
-    fn unlock(&self, now: Stamp) -> Option<bool> {
-        self.change(|inner| inner.unlocked_at = Some(now))
+    /// A successful authentication: the delay counts from `now`. Only if the
+    /// history key really is in memory: an unlocked state without the key
+    /// would be a lie.
+    pub(crate) fn unlock(&self, now: Stamp) -> Option<bool> {
+        self.change(|inner| {
+            if inner.keys.is_open() {
+                inner.unlocked_at = Some(now);
+            }
+        })
     }
 
     fn begin_auth(&self) -> Begin {
@@ -294,27 +298,90 @@ impl Lock {
     }
 }
 
-/// Why an authentication did not go through.
+/// Why an unlock did not go through.
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
     /// Closed by the user, or by the system (screen locked, app quitting):
     /// nothing to report.
     Cancelled,
+    /// The Secure Enclave key cannot be used any more: starting over is the
+    /// only way out.
+    KeyLost,
     /// Shown under the unlock button. `code` is the LocalAuthentication error
-    /// code, for the log.
+    /// code (0 when it did not come from there), for the log.
     Failed { code: isize, message: String },
+}
+
+/// What the lock screen says for an `LAError` code the bridge returned.
+fn authentication_failure(code: isize) -> Failure {
+    let message = match code {
+        la_error::USER_CANCEL | la_error::SYSTEM_CANCEL | la_error::APP_CANCEL => {
+            return Failure::Cancelled;
+        }
+        la_error::AUTHENTICATION_FAILED => "L'authentification a échoué.",
+        la_error::PASSCODE_NOT_SET => "Aucun mot de passe n'est défini sur ce Mac.",
+        la_error::BIOMETRY_LOCKOUT => "Touch ID est verrouillé : utilise le mot de passe du Mac.",
+        _ => "Impossible de vérifier ton identité pour l'instant.",
+    };
+    Failure::Failed {
+        code,
+        message: message.to_owned(),
+    }
+}
+
+/// Why `History::unlock` failed, for the lock screen.
+fn failure(err: &HistoryError) -> Failure {
+    use HistoryError as Error;
+    match err {
+        Error::Enclave(EnclaveError::Authentication { code }) => authentication_failure(*code),
+        Error::KeyLost | Error::Enclave(EnclaveError::KeyUnusable) => Failure::KeyLost,
+        // Another unlock is already waiting for the user.
+        Error::Busy => Failure::Cancelled,
+        Error::Enclave(EnclaveError::Unavailable) => Failure::Failed {
+            code: 0,
+            message: "Ce Mac n'a pas de Secure Enclave : l'historique ne peut pas être protégé."
+                .to_owned(),
+        },
+        // Nothing about the history in what is shown or logged: only the kind
+        // of failure (a database, a disk, the encryption).
+        _ => Failure::Failed {
+            code: 0,
+            message: "L'historique n'a pas pu être ouvert.".to_owned(),
+        },
+    }
+}
+
+/// Asks the Secure Enclave for the history (the Touch ID prompt), and marks
+/// the lock open once the history key is in memory. Blocks until the user
+/// answered. Returns the change of state, if there was one.
+fn open_history(lock: &Lock, history: &History, now: Stamp) -> Result<Option<bool>, Failure> {
+    history.unlock(REASON).map_err(|err| failure(&err))?;
+    Ok(lock.unlock(now))
+}
+
+/// Starts the history over with a new key, once the old one is known to be
+/// unusable: everything in it is lost, so this is only for that case. Returns
+/// how many entries went.
+fn start_over(lock: &Lock, history: &History) -> Result<usize, String> {
+    if !lock.is_locked() || !history.key_lost() {
+        return Err("L'historique n'a pas besoin d'être réinitialisé.".to_owned());
+    }
+    history
+        .reset()
+        .map_err(|err| format!("Impossible de repartir de zéro : {err}"))
 }
 
 /// Loads the setting, manages the [`Lock`] (locked) and starts watching the
 /// system. Call once from `setup`, after `History` is managed and before the
 /// watcher starts.
 pub fn setup(app: &AppHandle) -> std::io::Result<()> {
-    let policy = app.state::<History>().lock_after().unwrap_or_else(|err| {
-        // Fail closed: an unreadable setting must not turn the lock off.
+    let history = app.state::<History>();
+    let policy = history.lock_after().unwrap_or_else(|err| {
+        // Fail closed: an unreadable setting must not make the lock lax.
         log::error!("could not read the lock setting: {err}");
         LockAfter::DEFAULT
     });
-    app.manage(Lock::new(policy));
+    app.manage(Lock::new(policy, history.keyring()));
     log::info!("history lock: {}, locked at launch", policy.key());
 
     #[cfg(target_os = "macos")]
@@ -333,7 +400,7 @@ fn announce(app: &AppHandle, change: Option<bool>) {
     }
 }
 
-/// Locks now. The popup is left as it is.
+/// Locks now (and forgets the history key). The popup is left as it is.
 pub fn lock_now(app: &AppHandle, reason: &str) -> Status {
     let lock = app.state::<Lock>();
     let change = lock.lock_now();
@@ -387,10 +454,7 @@ pub fn prompt_is_up(app: &AppHandle) -> bool {
 
 /// Applies a lock choice saved from the settings.
 pub fn apply_policy(app: &AppHandle, policy: LockAfter) {
-    let change = app.state::<Lock>().set_policy(policy, Stamp::now());
-    announce(app, change);
-    #[cfg(desktop)]
-    crate::tray::sync_lock_item(app, policy != LockAfter::Off);
+    app.state::<Lock>().set_policy(policy);
 }
 
 /// Relocks a history left open in a hidden popup once its delay ran out, so
@@ -427,7 +491,8 @@ impl Drop for Prompt {
 
 /// Asks for Touch ID (or the password) and opens the history. Returns the
 /// state afterwards: still locked if the user cancelled, or if a prompt was
-/// already up. `Err` carries a message for the lock screen.
+/// already up. `Err` carries a message for the lock screen, or
+/// [`KEY_LOST_ERROR`].
 pub async fn unlock(app: &AppHandle) -> Result<Status, String> {
     let lock = app.state::<Lock>();
     match lock.begin_auth() {
@@ -437,154 +502,57 @@ pub async fn unlock(app: &AppHandle) -> Result<Status, String> {
     }
     let _prompt = Prompt(app.clone());
 
-    match auth::authenticate().await {
-        Ok(()) => {
-            let change = lock.unlock(Stamp::now());
-            log::info!("unlocked");
+    // The prompt blocks until the user answers: a thread of its own, never
+    // the main one (the system prompt needs it free).
+    let handle = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        open_history(
+            &handle.state::<Lock>(),
+            &handle.state::<History>(),
+            Stamp::now(),
+        )
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(change)) => {
             announce(app, change);
+            if lock.is_locked() {
+                // The history locked again before the answer came back.
+                log::info!("unlock cancelled: locked again meanwhile");
+                return Ok(Status { locked: true });
+            }
+            log::info!("unlocked");
             Ok(Status { locked: false })
         }
-        Err(Failure::Cancelled) => {
+        Ok(Err(Failure::Cancelled)) => {
             log::info!("authentication cancelled");
             Ok(Status { locked: true })
         }
-        Err(Failure::Failed { code, message }) => {
+        Ok(Err(Failure::KeyLost)) => {
+            log::error!("the Secure Enclave key of the history cannot be used any more");
+            Err(KEY_LOST_ERROR.to_owned())
+        }
+        Ok(Err(Failure::Failed { code, message })) => {
             // Only the error code: nothing about the history goes to the logs.
-            log::warn!("authentication failed: LAError {code}");
+            log::warn!("unlock failed (code {code})");
             Err(message)
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod auth {
-    //! LocalAuthentication, kept thin: the policy is
-    //! `DeviceOwnerAuthentication`, so Touch ID falls back to the password
-    //! or an Apple Watch.
-
-    use block2::RcBlock;
-    use objc2::runtime::Bool;
-    use objc2_foundation::{NSError, NSString};
-    use objc2_local_authentication::{LAContext, LAError, LAPolicy};
-    use tauri::async_runtime::{Sender, channel};
-
-    use super::{Failure, REASON};
-
-    const POLICY: LAPolicy = LAPolicy::DeviceOwnerAuthentication;
-
-    /// Shows the system prompt and waits for the user.
-    pub async fn authenticate() -> Result<(), Failure> {
-        let (tx, mut rx) = channel(1);
-        start(tx)?;
-        match rx.recv().await {
-            Some(Ok(())) => Ok(()),
-            Some(Err(code)) => Err(failure(code)),
-            // The block went away without a reply: the context was torn down.
-            None => Err(Failure::Cancelled),
-        }
-    }
-
-    /// Calls LocalAuthentication, which answers later on a background queue,
-    /// through `tx`. Synchronous on purpose: the Objective-C objects must not
-    /// live across an `.await`.
-    fn start(tx: Sender<Result<(), isize>>) -> Result<(), Failure> {
-        // SAFETY: `new` of NSObject, on a class that supports it.
-        let context = unsafe { LAContext::new() };
-        // Not in the reply block (it could deadlock there).
-        // SAFETY: plain call on a context we own.
-        unsafe { context.canEvaluatePolicy_error(POLICY) }
-            .map_err(|error| failure(error.code()))?;
-
-        let reason = NSString::from_str(REASON);
-        // An evaluation ends when its context is released: the block keeps
-        // the context alive until LocalAuthentication has answered.
-        let keep_alive = context.clone();
-        let reply = RcBlock::new(move |success: Bool, error: *mut NSError| {
-            let _context = &keep_alive;
-            let result = if success.as_bool() {
-                Ok(())
-            } else {
-                // SAFETY: LocalAuthentication passes an NSError that is valid
-                // for the duration of this call, or null.
-                let code = unsafe { error.as_ref() }
-                    .map_or(LAError::AuthenticationFailed.0, NSError::code);
-                Err(code)
-            };
-            // The receiver is gone only if nobody waits for the answer.
-            let _ = tx.try_send(result);
-        });
-        // SAFETY: the block only touches a channel sender and a retained
-        // context, both fine on any thread, and LocalAuthentication copies it.
-        unsafe { context.evaluatePolicy_localizedReason_reply(POLICY, &reason, &reply) };
-        Ok(())
-    }
-
-    /// Maps a LocalAuthentication error code to what the lock screen says.
-    pub(super) fn failure(code: isize) -> Failure {
-        let message = match LAError(code) {
-            LAError::UserCancel | LAError::SystemCancel | LAError::AppCancel => {
-                return Failure::Cancelled;
-            }
-            LAError::AuthenticationFailed => "L'authentification a échoué.",
-            LAError::PasscodeNotSet => "Aucun mot de passe n'est défini sur ce Mac.",
-            LAError::BiometryLockout => "Touch ID est verrouillé : utilise le mot de passe du Mac.",
-            _ => "Impossible de vérifier ton identité pour l'instant.",
-        };
-        Failure::Failed {
-            code,
-            message: message.to_owned(),
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn cancelling_is_not_a_failure() {
-            for error in [
-                LAError::UserCancel,
-                LAError::SystemCancel,
-                LAError::AppCancel,
-            ] {
-                assert_eq!(failure(error.0), Failure::Cancelled);
-            }
-        }
-
-        #[test]
-        fn failures_keep_their_code_for_the_log() {
-            for code in [
-                LAError::AuthenticationFailed.0,
-                LAError::PasscodeNotSet.0,
-                LAError::BiometryLockout.0,
-                LAError::NotInteractive.0,
-                12345,
-            ] {
-                match failure(code) {
-                    Failure::Failed {
-                        code: kept,
-                        message,
-                    } => {
-                        assert_eq!(kept, code);
-                        assert!(!message.is_empty());
-                    }
-                    other => panic!("{code} should be a failure, got {other:?}"),
-                }
-            }
+        Err(err) => {
+            log::error!("the unlock did not run: {err}");
+            Err("Impossible de vérifier ton identité pour l'instant.".to_owned())
         }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod auth {
-    use super::Failure;
-
-    pub async fn authenticate() -> Result<(), Failure> {
-        Err(Failure::Failed {
-            code: 0,
-            message: "Touch ID n'existe que sur macOS.".to_owned(),
-        })
-    }
+/// Starts the history over with a new Secure Enclave key (the old one cannot
+/// be used any more, so its content is gone). Only possible once an unlock
+/// found the key unusable.
+pub fn reset(app: &AppHandle) -> Result<Status, String> {
+    let removed = start_over(&app.state::<Lock>(), &app.state::<History>())?;
+    log::warn!("history started over with a new key, {removed} entries removed");
+    clipboard::notify_changed(app);
+    Ok(status(app))
 }
 
 #[cfg(target_os = "macos")]
@@ -743,7 +711,14 @@ mod system {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use zeroize::Zeroizing;
+
     use super::*;
+    use crate::clipboard::{Capture, Captured};
+    use crate::enclave::soft::{Outcome, Soft};
+    use crate::testing::TempDir;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -765,18 +740,26 @@ mod tests {
         }
     }
 
-    /// Unlocked by an authentication at the returned moment.
-    fn unlocked(policy: LockAfter) -> (Lock, Stamp) {
-        let lock = Lock::new(policy);
+    /// A lock that starts locked, and the place of its key.
+    fn locked(policy: LockAfter) -> (Lock, KeyRing) {
+        let keys = KeyRing::default();
+        (Lock::new(policy, keys.clone()), keys)
+    }
+
+    /// Unlocked by an authentication at the returned moment, with a history
+    /// key in memory as `History::unlock` would leave it.
+    fn unlocked(policy: LockAfter) -> (Lock, KeyRing, Stamp) {
+        let (lock, keys) = locked(policy);
+        keys.set(Zeroizing::new([7; 32]));
         let at = Stamp::now();
         lock.unlock(at);
-        (lock, at)
+        (lock, keys, at)
     }
 
     #[test]
-    fn choices_are_off_always_and_three_delays_with_ten_minutes_by_default() {
+    fn choices_are_always_and_three_delays_with_ten_minutes_by_default() {
         let keys: Vec<_> = LockAfter::CHOICES.iter().map(|c| c.key()).collect();
-        assert_eq!(keys, ["off", "always", "5min", "10min", "15min"]);
+        assert_eq!(keys, ["always", "5min", "10min", "15min"]);
         assert_eq!(LockAfter::DEFAULT, LockAfter::Min10);
         assert!(LockAfter::CHOICES.contains(&LockAfter::DEFAULT));
     }
@@ -786,7 +769,10 @@ mod tests {
         for choice in LockAfter::CHOICES {
             assert_eq!(LockAfter::from_key(choice.key()), Some(choice));
         }
-        for key in ["", "OFF", "1min", "20min", "10", "10 min", "never", "0"] {
+        // "off" is not a choice any more: a stored one reads as the default.
+        for key in [
+            "", "OFF", "off", "1min", "20min", "10", "10 min", "never", "0",
+        ] {
             assert_eq!(LockAfter::from_key(key), None, "{key:?}");
         }
     }
@@ -796,7 +782,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&LockAfter::Min5).unwrap(), "\"5min\"");
         assert_eq!(
             serde_json::to_string(&LockAfter::CHOICES).unwrap(),
-            "[\"off\",\"always\",\"5min\",\"10min\",\"15min\"]"
+            "[\"always\",\"5min\",\"10min\",\"15min\"]"
         );
     }
 
@@ -812,35 +798,30 @@ mod tests {
     }
 
     #[test]
-    fn off_never_expires_and_always_expires_at_once() {
-        assert!(LockAfter::Off.still_open(Duration::MAX));
+    fn always_expires_at_once() {
         assert!(!LockAfter::Always.still_open(Duration::ZERO));
     }
 
     #[test]
-    fn starts_locked_unless_the_lock_is_off() {
-        for policy in [
-            LockAfter::Always,
-            LockAfter::Min5,
-            LockAfter::Min10,
-            LockAfter::Min15,
-        ] {
-            assert!(Lock::new(policy).is_locked(), "{policy:?}");
+    fn starts_locked_whatever_the_choice() {
+        for policy in LockAfter::CHOICES {
+            assert!(locked(policy).0.is_locked(), "{policy:?}");
         }
-        assert!(!Lock::new(LockAfter::Off).is_locked());
     }
 
     #[test]
     fn locked_commands_fail_with_the_locked_error() {
-        let lock = Lock::new(LockAfter::Min10);
+        let (lock, keys) = locked(LockAfter::Min10);
         assert_eq!(lock.require_unlocked(), Err(LOCKED_ERROR.to_owned()));
+        keys.set(Zeroizing::new([7; 32]));
         lock.unlock(Stamp::now());
         assert_eq!(lock.require_unlocked(), Ok(()));
     }
 
     #[test]
     fn unlocking_reports_a_change_once() {
-        let lock = Lock::new(LockAfter::Min10);
+        let (lock, keys) = locked(LockAfter::Min10);
+        keys.set(Zeroizing::new([7; 32]));
         assert_eq!(lock.unlock(Stamp::now()), Some(false));
         assert_eq!(lock.unlock(Stamp::now()), None);
         assert_eq!(lock.lock_now(), Some(true));
@@ -848,8 +829,51 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_unlocked_state_without_the_key() {
+        let (lock, keys) = locked(LockAfter::Min10);
+        assert_eq!(lock.unlock(Stamp::now()), None);
+        assert!(lock.is_locked());
+        assert_eq!(lock.require_unlocked(), Err(LOCKED_ERROR.to_owned()));
+
+        // The key is there, then goes (a lock that raced the unlock).
+        keys.set(Zeroizing::new([7; 32]));
+        keys.clear();
+        assert_eq!(lock.unlock(Stamp::now()), None);
+        assert!(lock.is_locked());
+    }
+
+    #[test]
+    fn every_way_of_locking_forgets_the_key() {
+        let key_is_gone = |keys: &KeyRing| !keys.is_open();
+
+        let (lock, keys, _) = unlocked(LockAfter::Min10);
+        assert!(keys.is_open());
+        assert_eq!(lock.lock_now(), Some(true));
+        assert!(key_is_gone(&keys));
+
+        let (lock, keys, at) = unlocked(LockAfter::Min10);
+        assert_eq!(lock.check_expiry(at.plus(10 * MINUTE)), Some(true));
+        assert!(key_is_gone(&keys));
+
+        let (lock, keys, _) = unlocked(LockAfter::Always);
+        assert_eq!(lock.popup_hidden(), Some(true));
+        assert!(key_is_gone(&keys));
+
+        // Locking when already locked wipes too: nothing is ever left behind.
+        let (lock, keys) = locked(LockAfter::Min10);
+        keys.set(Zeroizing::new([7; 32]));
+        assert_eq!(lock.lock_now(), None);
+        assert!(key_is_gone(&keys));
+
+        // While a delay is open, closing the popup keeps the key.
+        let (lock, keys, _) = unlocked(LockAfter::Min10);
+        assert_eq!(lock.popup_hidden(), None);
+        assert!(keys.is_open());
+    }
+
+    #[test]
     fn the_delay_counts_from_the_authentication_not_from_use() {
-        let (lock, at) = unlocked(LockAfter::Min10);
+        let (lock, _, at) = unlocked(LockAfter::Min10);
         // Opening the popup again and again does not restart the clock.
         assert_eq!(lock.check_expiry(at.plus(4 * MINUTE)), None);
         assert_eq!(lock.check_expiry(at.plus(9 * MINUTE)), None);
@@ -860,7 +884,7 @@ mod tests {
 
     #[test]
     fn a_new_authentication_restarts_the_clock() {
-        let (lock, at) = unlocked(LockAfter::Min5);
+        let (lock, _, at) = unlocked(LockAfter::Min5);
         let again = at.plus(4 * MINUTE);
         lock.unlock(again);
         assert_eq!(lock.check_expiry(again.plus(4 * MINUTE)), None);
@@ -870,20 +894,20 @@ mod tests {
     #[test]
     fn a_delay_that_ran_out_is_only_noticed_when_checked() {
         // An open popup is not yanked: nothing locks until a check happens.
-        let (lock, _) = unlocked(LockAfter::Min5);
+        let (lock, _, _) = unlocked(LockAfter::Min5);
         assert!(!lock.is_locked());
         assert_eq!(lock.require_unlocked(), Ok(()));
     }
 
     #[test]
     fn sleep_time_counts_even_though_the_monotonic_clock_stops() {
-        let (lock, at) = unlocked(LockAfter::Min10);
+        let (lock, _, at) = unlocked(LockAfter::Min10);
         assert_eq!(lock.check_expiry(at.slept(11 * MINUTE)), Some(true));
     }
 
     #[test]
     fn a_wall_clock_set_back_does_not_extend_the_delay() {
-        let (lock, at) = unlocked(LockAfter::Min10);
+        let (lock, _, at) = unlocked(LockAfter::Min10);
         let back = Stamp {
             mono: at.mono + 11 * MINUTE,
             wall: at.wall - 3600 * MINUTE,
@@ -893,65 +917,39 @@ mod tests {
 
     #[test]
     fn every_opening_locks_when_the_popup_opens_and_when_it_closes() {
-        let (lock, at) = unlocked(LockAfter::Always);
+        let (lock, keys, at) = unlocked(LockAfter::Always);
         assert_eq!(lock.popup_hidden(), Some(true));
 
+        keys.set(Zeroizing::new([7; 32]));
         lock.unlock(at);
         assert_eq!(lock.check_expiry(at), Some(true));
     }
 
     #[test]
     fn closing_the_popup_keeps_a_delay_open() {
-        let (lock, _) = unlocked(LockAfter::Min10);
+        let (lock, _, _) = unlocked(LockAfter::Min10);
         assert_eq!(lock.popup_hidden(), None);
         assert!(!lock.is_locked());
     }
 
     #[test]
     fn locking_now_beats_the_delay() {
-        let (lock, _) = unlocked(LockAfter::Min15);
+        let (lock, _, _) = unlocked(LockAfter::Min15);
         assert_eq!(lock.lock_now(), Some(true));
         assert!(lock.is_locked());
     }
 
     #[test]
-    fn with_the_lock_off_nothing_locks() {
-        let lock = Lock::new(LockAfter::Off);
-        assert_eq!(lock.lock_now(), None);
-        assert_eq!(lock.popup_hidden(), None);
-        assert_eq!(lock.check_expiry(Stamp::now().plus(1000 * MINUTE)), None);
-        assert_eq!(lock.require_unlocked(), Ok(()));
-    }
-
-    #[test]
-    fn turning_the_lock_on_from_off_keeps_the_history_open() {
-        let lock = Lock::new(LockAfter::Off);
-        // The screen locked while the lock was off: nothing to relock.
-        lock.lock_now();
-        let at = Stamp::now();
-        assert_eq!(lock.set_policy(LockAfter::Min10, at), None);
-        assert!(!lock.is_locked());
-        // From then on the delay counts.
-        assert_eq!(lock.check_expiry(at.plus(10 * MINUTE)), Some(true));
-    }
-
-    #[test]
     fn changing_the_delay_applies_at_the_next_check() {
-        let (lock, at) = unlocked(LockAfter::Min15);
-        assert_eq!(lock.set_policy(LockAfter::Min5, at), None);
+        let (lock, _, at) = unlocked(LockAfter::Min15);
+        lock.set_policy(LockAfter::Min5);
+        assert!(!lock.is_locked());
         assert_eq!(lock.check_expiry(at.plus(6 * MINUTE)), Some(true));
     }
 
     #[test]
-    fn turning_the_lock_off_opens_a_locked_history() {
-        let lock = Lock::new(LockAfter::Min10);
-        assert_eq!(lock.set_policy(LockAfter::Off, Stamp::now()), Some(false));
-        assert_eq!(lock.policy(), LockAfter::Off);
-    }
-
-    #[test]
     fn one_prompt_at_a_time() {
-        let lock = Lock::new(LockAfter::Min10);
+        let (lock, _) = locked(LockAfter::Min10);
         assert_eq!(lock.begin_auth(), Begin::Started);
         assert_eq!(lock.begin_auth(), Begin::Busy);
         lock.end_auth(Instant::now());
@@ -960,14 +958,13 @@ mod tests {
 
     #[test]
     fn no_prompt_when_there_is_nothing_to_unlock() {
-        let (lock, _) = unlocked(LockAfter::Min10);
+        let (lock, _, _) = unlocked(LockAfter::Min10);
         assert_eq!(lock.begin_auth(), Begin::Unneeded);
-        assert_eq!(Lock::new(LockAfter::Off).begin_auth(), Begin::Unneeded);
     }
 
     #[test]
     fn the_popup_survives_blur_while_the_prompt_is_up_and_a_moment_after() {
-        let lock = Lock::new(LockAfter::Min10);
+        let (lock, _) = locked(LockAfter::Min10);
         let now = Instant::now();
         assert!(!lock.prompt_is_up(now));
 
@@ -977,5 +974,203 @@ mod tests {
         lock.end_auth(now);
         assert!(lock.prompt_is_up(now + PROMPT_GRACE / 2));
         assert!(!lock.prompt_is_up(now + PROMPT_GRACE));
+    }
+
+    // ----- Authentication, with a software Secure Enclave -----
+
+    struct Fixture {
+        _dir: TempDir,
+        soft: Arc<Soft>,
+        history: History,
+        lock: Lock,
+    }
+
+    fn fixture(name: &str) -> Fixture {
+        let dir = TempDir::new(name);
+        let soft = Arc::new(Soft::new());
+        let history = History::open(&dir.0, soft.clone()).unwrap();
+        let lock = Lock::new(LockAfter::Min10, history.keyring());
+        Fixture {
+            _dir: dir,
+            soft,
+            history,
+            lock,
+        }
+    }
+
+    fn text(s: &str) -> Capture {
+        Capture {
+            content: Captured::Text(s.to_owned()),
+            source_app: None,
+            source_bundle_id: None,
+        }
+    }
+
+    #[test]
+    fn unlocking_opens_the_history_with_one_touch_id_and_says_why() {
+        let f = fixture("unlock");
+        f.history.record(text("captured while locked")).unwrap();
+        assert!(f.lock.is_locked());
+        assert!(f.history.list().is_err());
+
+        let change = open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+
+        assert_eq!(change, Some(false));
+        assert!(!f.lock.is_locked());
+        assert_eq!(f.lock.require_unlocked(), Ok(()));
+        assert_eq!(f.history.list().unwrap().len(), 1);
+        assert_eq!(f.soft.prompts(), 1);
+        assert_eq!(f.soft.last_reason().as_deref(), Some(REASON));
+        assert_eq!(REASON, "déverrouiller l'historique du presse-papier");
+    }
+
+    #[test]
+    fn a_cancelled_prompt_leaves_everything_locked() {
+        let f = fixture("cancel");
+        f.history.record(text("a")).unwrap();
+        f.soft.answer(Outcome::Cancel);
+
+        let outcome = open_history(&f.lock, &f.history, Stamp::now());
+
+        assert_eq!(outcome, Err(Failure::Cancelled));
+        assert!(f.lock.is_locked());
+        assert!(!f.history.keyring().is_open());
+        assert!(f.history.list().is_err());
+        // Capture was never interrupted.
+        f.history.record(text("b")).unwrap();
+        // And the user can try again.
+        f.soft.answer(Outcome::Accept);
+        assert!(open_history(&f.lock, &f.history, Stamp::now()).is_ok());
+        assert_eq!(f.history.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_refused_prompt_says_why_and_stays_locked() {
+        let f = fixture("refuse");
+        f.soft.answer(Outcome::Refuse);
+
+        let outcome = open_history(&f.lock, &f.history, Stamp::now());
+
+        assert_eq!(
+            outcome,
+            Err(Failure::Failed {
+                code: la_error::AUTHENTICATION_FAILED,
+                message: "L'authentification a échoué.".to_owned()
+            })
+        );
+        assert!(f.lock.is_locked());
+    }
+
+    #[test]
+    fn locking_forgets_the_key_and_the_history_stops_answering() {
+        let f = fixture("relock");
+        open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+        f.history.record(text("while open")).unwrap();
+        assert!(f.history.list().is_ok());
+
+        assert_eq!(f.lock.lock_now(), Some(true));
+
+        assert!(!f.history.keyring().is_open());
+        assert!(matches!(f.history.list(), Err(HistoryError::Locked)));
+        // Captured locked, then opened again by the next unlock.
+        f.history.record(text("while locked")).unwrap();
+        open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+        assert_eq!(f.history.list().unwrap().len(), 2);
+        assert_eq!(f.soft.prompts(), 2);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_used_any_more_offers_starting_over_and_only_then() {
+        let f = fixture("key-lost");
+        f.history.record(text("doomed")).unwrap();
+        // Nothing to start over from while the key works.
+        assert!(start_over(&f.lock, &f.history).is_err());
+        assert_eq!(f.history.stats().unwrap().texts, 1);
+
+        f.soft.answer(Outcome::KeyLost);
+        let outcome = open_history(&f.lock, &f.history, Stamp::now());
+        assert_eq!(outcome, Err(Failure::KeyLost));
+        assert!(f.lock.is_locked());
+
+        assert_eq!(start_over(&f.lock, &f.history), Ok(1));
+        assert_eq!(f.history.stats().unwrap().texts, 0);
+        // A new key: unlocking works, and there is nothing to start over from.
+        f.soft.answer(Outcome::Accept);
+        assert!(open_history(&f.lock, &f.history, Stamp::now()).is_ok());
+        assert!(start_over(&f.lock, &f.history).is_err());
+    }
+
+    #[test]
+    fn starting_over_is_refused_while_unlocked() {
+        let f = fixture("start-over-unlocked");
+        f.soft.answer(Outcome::KeyLost);
+        let _ = open_history(&f.lock, &f.history, Stamp::now());
+        assert!(f.history.key_lost());
+
+        // The history is somehow open (a later unlock worked): no wipe.
+        f.soft.answer(Outcome::Accept);
+        open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+        assert!(start_over(&f.lock, &f.history).is_err());
+        assert!(!f.history.key_lost());
+    }
+
+    #[test]
+    fn failures_are_shown_in_french_without_details_from_the_history() {
+        let message = |err: HistoryError| match failure(&err) {
+            Failure::Failed { message, .. } => message,
+            other => panic!("expected a message, got {other:?}"),
+        };
+        assert_eq!(
+            message(HistoryError::Io(std::io::Error::other("/secret/path"))),
+            "L'historique n'a pas pu être ouvert."
+        );
+        assert!(
+            message(HistoryError::Enclave(EnclaveError::Unavailable)).contains("Secure Enclave")
+        );
+        assert_eq!(
+            failure(&HistoryError::Enclave(EnclaveError::Authentication {
+                code: la_error::USER_CANCEL
+            })),
+            Failure::Cancelled
+        );
+        assert_eq!(failure(&HistoryError::Busy), Failure::Cancelled);
+        assert_eq!(failure(&HistoryError::KeyLost), Failure::KeyLost);
+        assert_eq!(
+            failure(&HistoryError::Enclave(EnclaveError::KeyUnusable)),
+            Failure::KeyLost
+        );
+    }
+
+    #[test]
+    fn cancelling_is_not_a_failure() {
+        for code in [
+            la_error::USER_CANCEL,
+            la_error::SYSTEM_CANCEL,
+            la_error::APP_CANCEL,
+        ] {
+            assert_eq!(authentication_failure(code), Failure::Cancelled);
+        }
+    }
+
+    #[test]
+    fn failures_keep_their_code_for_the_log() {
+        for code in [
+            la_error::AUTHENTICATION_FAILED,
+            la_error::PASSCODE_NOT_SET,
+            la_error::BIOMETRY_LOCKOUT,
+            -1004, // LAError.notInteractive
+            12345,
+        ] {
+            match authentication_failure(code) {
+                Failure::Failed {
+                    code: kept,
+                    message,
+                } => {
+                    assert_eq!(kept, code);
+                    assert!(!message.is_empty());
+                }
+                other => panic!("{code} should be a failure, got {other:?}"),
+            }
+        }
     }
 }

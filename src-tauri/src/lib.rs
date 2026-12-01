@@ -1,10 +1,15 @@
 #[cfg(target_os = "macos")]
 mod backup;
 mod clipboard;
+mod crypto;
+mod enclave;
+mod images;
 mod lock;
 #[cfg(target_os = "macos")]
 mod paste;
 mod popup;
+#[cfg(test)]
+mod testing;
 #[cfg(desktop)]
 mod tray;
 
@@ -33,7 +38,7 @@ struct Settings {
     retention_choices: [u32; 3],
     /// When the Touch ID lock applies: one of `lock_choices`.
     lock_after: LockAfter,
-    lock_choices: [LockAfter; 5],
+    lock_choices: [LockAfter; 4],
     stats: Stats,
     /// Apps whose copies are never kept, sorted by name.
     ignored_apps: Vec<IgnoredApp>,
@@ -125,6 +130,14 @@ async fn unlock(app: AppHandle) -> Result<Status, String> {
 #[tauri::command]
 fn lock_now(app: AppHandle) -> Status {
     lock::lock_now(&app, "requested")
+}
+
+/// Starts the history over with a new Secure Enclave key, for when the old
+/// one cannot be used any more (`unlock` rejected with `KEY_LOST_ERROR`): what
+/// the history held is lost for good. Refused otherwise.
+#[tauri::command]
+fn reset_history(app: AppHandle) -> Result<Status, String> {
+    lock::reset(&app)
 }
 
 /// Empties the history, image files included. The clipboard itself is left alone.
@@ -221,6 +234,8 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
+        // The pictures of the history, decrypted in memory (see `images`).
+        .register_asynchronous_uri_scheme_protocol(images::SCHEME, images::handle)
         .setup(|app| {
             // Background app, like Maccy: no Dock icon, only the menu bar icon.
             #[cfg(target_os = "macos")]
@@ -231,7 +246,11 @@ pub fn run() {
                 let _ = std::fs::remove_dir_all(cache.join("images"));
             }
             let data_dir = app.path().app_data_dir()?;
-            let history = History::open(&data_dir)?;
+            // The key of the history lives in this Mac's Secure Enclave. Without
+            // one, the app does not start: nothing is kept in clear instead.
+            let history = History::open(&data_dir, enclave::system()).inspect_err(|err| {
+                log::error!("the history cannot be opened: {err}");
+            })?;
             // Copies must not live on in backups after they leave the history.
             #[cfg(target_os = "macos")]
             if let Err(err) = backup::exclude_from_backups(&data_dir) {
@@ -278,7 +297,8 @@ pub fn run() {
             running_apps,
             lock_state,
             unlock,
-            lock_now
+            lock_now,
+            reset_history
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

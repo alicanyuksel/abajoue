@@ -27,7 +27,7 @@ import {
 const TOAST_MS = 1600;
 
 export default function App() {
-  const { locked, setLocked, authenticating, error: lockError, unlock } = useLock();
+  const { locked, setLocked, authenticating, error: lockError, keyLost, unlock, reset } = useLock();
   const { entries, loaded, error, fresh } = useClipboardHistory(locked);
   const [cheek, setCheek] = useState<Cheek>("text");
   const [query, setQuery] = useState("");
@@ -153,7 +153,8 @@ export default function App() {
         if (event.key === "Escape") {
           event.preventDefault();
           void hidePopup();
-        } else if (event.key === "Enter") {
+        } else if (event.key === "Enter" && !(event.target instanceof Element && event.target.closest(".lock-confirm"))) {
+          // (Enter on a button of the "start over" question presses that button.)
           event.preventDefault();
           void unlockAndOpen();
         }
@@ -287,7 +288,13 @@ export default function App() {
       </header>
 
       {locked ? (
-        <LockScreen authenticating={authenticating} error={lockError} onUnlock={() => void unlockAndOpen()} />
+        <LockScreen
+          authenticating={authenticating}
+          error={lockError}
+          keyLost={keyLost}
+          onUnlock={() => void unlockAndOpen()}
+          onReset={() => void reset()}
+        />
       ) : (
         <>
           {/* Out of reach (focus, clicks, screen readers) while the sheet covers it. */}

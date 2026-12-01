@@ -12,7 +12,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSDictionary, NSString};
 
 use super::classify::{self, Decision, IgnoreReason};
-use super::history::EntryContent;
+use super::history::Plain;
 use super::{Capture, Captured, RunningApp, secrets};
 
 /// Result of one poll.
@@ -128,27 +128,18 @@ fn read_image(pasteboard: &NSPasteboard, has_png: bool) -> Option<Captured> {
 
 /// Puts an entry back on the general pasteboard, tagged with
 /// [`classify::OWN_COPY`] so the watcher skips it.
-pub fn write(content: &EntryContent) -> Result<(), String> {
-    // Read the file before touching the pasteboard, so a missing image
-    // leaves the current clipboard as it is.
-    let png = match content {
-        EntryContent::Text { .. } => None,
-        EntryContent::Image { path, .. } => Some(
-            std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?,
-        ),
-    };
-
+pub fn write(content: &Plain) -> Result<(), String> {
     autoreleasepool(|_| {
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
 
-        let written = match (content, png) {
-            (EntryContent::Text { text }, _) => pasteboard.setString_forType(
+        let written = match content {
+            Plain::Text(text) => pasteboard.setString_forType(
                 &NSString::from_str(text),
                 &NSString::from_str(classify::TEXT),
             ),
-            (EntryContent::Image { .. }, Some(png)) => {
-                let png = NSData::from_vec(png);
+            Plain::Image(png) => {
+                let png = NSData::with_bytes(png);
                 // TIFF as well: some apps only paste images in that format.
                 let tiff = NSBitmapImageRep::imageRepWithData(&png)
                     .and_then(|rep| rep.TIFFRepresentation());
@@ -157,7 +148,6 @@ pub fn write(content: &EntryContent) -> Result<(), String> {
                 }
                 pasteboard.setData_forType(Some(&png), &NSString::from_str(classify::PNG))
             }
-            (EntryContent::Image { .. }, None) => false,
         };
 
         pasteboard.setData_forType(
@@ -270,10 +260,7 @@ mod tests {
     #[test]
     #[ignore = "overwrites the system clipboard"]
     fn write_keeps_emoji_and_accents_and_marks_own_copy() {
-        write(&EntryContent::Text {
-            text: TRICKY.to_owned(),
-        })
-        .unwrap();
+        write(&Plain::Text(zeroize::Zeroizing::new(TRICKY.to_owned()))).unwrap();
 
         let (text, types) = autoreleasepool(|_| {
             let pasteboard = NSPasteboard::generalPasteboard();

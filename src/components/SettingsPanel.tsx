@@ -19,7 +19,6 @@ const DURATIONS: Record<number, string> = { 1: "1 jour", 3: "3 jours", 7: "1 sem
 const duration = (days: number) => DURATIONS[days] ?? `${days} jours`;
 
 const LOCK_LABELS: Record<LockAfter, string> = {
-  off: "Désactivé",
   always: "À chaque ouverture",
   "5min": "5 min",
   "10min": "10 min",
@@ -28,15 +27,12 @@ const LOCK_LABELS: Record<LockAfter, string> = {
 
 /** What the choice means, under the choices. */
 function lockNote(after: LockAfter): string {
-  switch (after) {
-    case "off":
-      return "L'historique s'ouvre sans rien demander. Touch ID ne protège plus les copies.";
-    case "always":
-      return "Touch ID est demandé à chaque ouverture de l'historique. Les nouvelles copies sont gardées quand même.";
-    default:
-      // "10min" → 10
-      return `Après Touch ID, l'historique reste ouvert ${parseInt(after, 10)} minutes. Il se reverrouille dès que l'écran se verrouille ou que le Mac se met en veille. Les nouvelles copies sont gardées quand même.`;
+  const kept = "Les nouvelles copies sont gardées quand même, chiffrées.";
+  if (after === "always") {
+    return `Touch ID est demandé à chaque ouverture de l'historique. ${kept}`;
   }
+  // "10min" → 10
+  return `Après Touch ID, l'historique reste ouvert ${parseInt(after, 10)} minutes. Il se reverrouille dès que l'écran se verrouille ou que le Mac se met en veille. ${kept}`;
 }
 
 /**
@@ -217,6 +213,10 @@ export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onErr
           onChoose={chooseLock}
         />
         <p className="sheet-note">{lockNote(lockAfter)}</p>
+        <p className="sheet-note">
+          Sur le disque, l'historique est chiffré : la clé reste dans la puce Secure Enclave du Mac et ne
+          s'ouvre qu'avec Touch ID (ou le mot de passe du Mac). Copier les fichiers ne donne rien.
+        </p>
       </section>
 
       <section className="sheet-group" aria-labelledby="ignored-title">

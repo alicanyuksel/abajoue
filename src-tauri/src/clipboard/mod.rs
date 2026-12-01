@@ -1,10 +1,10 @@
 //! Clipboard capture: watches the pasteboard, keeps a history, notifies the UI.
 //!
-//! Nothing sensitive is ever kept. A copy is dropped, before its content is
-//! even read when possible, if it is marked concealed by a password manager,
-//! if it comes from an app the user ignores, or if its text holds a secret
-//! (API key, token, private key). The logs name the reason and the app, never
-//! the content.
+//! Nothing sensitive is ever kept in clear: what is kept is encrypted (see
+//! `history`). A copy is dropped, before its content is even read when
+//! possible, if it is marked concealed by a password manager, if it comes from
+//! an app the user ignores, or if its text holds a secret (API key, token,
+//! private key). The logs name the reason and the app, never the content.
 
 mod classify;
 mod history;
@@ -18,7 +18,9 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-pub use history::{ClipEntry, History, IgnoredApp, RETENTION_CHOICES, Stats};
+pub use history::{
+    ClipEntry, Error as HistoryError, History, IgnoredApp, KeyRing, RETENTION_CHOICES, Stats,
+};
 
 #[cfg(target_os = "macos")]
 use crate::lock::Lock;
@@ -200,11 +202,12 @@ pub fn spawn_watcher(_app: AppHandle) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn copy_entry(app: &AppHandle, id: i64) -> Result<(), String> {
     let history = app.state::<History>();
-    let entry = history
-        .get(id)
+    // Decrypted in memory, for the pasteboard only.
+    let content = history
+        .content(id)
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("no clipboard entry #{id}"))?;
-    macos::write(&entry.content)?;
+    macos::write(&content)?;
 
     if let Some(entry) = history.touch(id).map_err(|err| err.to_string())? {
         log::info!("copied back {} #{id}", describe(&entry));

@@ -11,11 +11,9 @@ export type TextEntry = EntryBase & { kind: "text"; text: string };
 
 export type ImageEntry = EntryBase & {
   kind: "image";
-  /** Absolute path of the PNG file (a data URI with the demo data). */
-  path: string;
   width: number;
   height: number;
-  /** Size of the PNG file. */
+  /** Size of the PNG. The picture itself comes from `ClipboardApi.imageSrc`. */
   bytes: number;
 };
 
@@ -41,8 +39,11 @@ export type IgnoredApp = {
   name: string;
 };
 
-/** When the Touch ID lock applies, as stored by Rust (`LockAfter` in src-tauri/src/lock.rs). */
-export type LockAfter = "off" | "always" | "5min" | "10min" | "15min";
+/**
+ * When the Touch ID lock applies, as stored by Rust (`LockAfter` in src-tauri/src/lock.rs).
+ * There is no "never": what is on disk is encrypted, and only Touch ID opens it.
+ */
+export type LockAfter = "always" | "5min" | "10min" | "15min";
 
 /** Mirrors `Status` in src-tauri/src/lock.rs: sent by `lock:changed`, returned by the lock commands. */
 export type LockStatus = { locked: boolean };
@@ -50,6 +51,14 @@ export type LockStatus = { locked: boolean };
 /** What every command rejects with while the history is locked (`LOCKED_ERROR` in lock.rs). */
 export const LOCKED_ERROR = "locked";
 export const isLockedError = (err: unknown) => String(err) === LOCKED_ERROR;
+
+/**
+ * What `unlock` rejects with when the Secure Enclave key cannot be used any more
+ * (`KEY_LOST_ERROR` in lock.rs): the history is unreadable for good, and the
+ * lock screen offers to start over with a new key.
+ */
+export const KEY_LOST_ERROR = "key-lost";
+export const isKeyLostError = (err: unknown) => String(err) === KEY_LOST_ERROR;
 
 /** Mirrors `Settings` in src-tauri/src/lib.rs. */
 export type Settings = {
@@ -78,6 +87,10 @@ export interface ClipboardApi {
    * `paste`, also pastes it into the app the user came from.
    */
   copyEntry(id: number, paste: boolean): Promise<void>;
+  /**
+   * Where the webview loads a picture from: Rust decrypts it from the disk, in
+   * memory, for as long as the history is unlocked (`abajoue-image://`).
+   */
   imageSrc(entry: ImageEntry): string;
   /** Entries went away (expired, or the history was cleared): reload it. */
   onChanged(handler: () => void): Promise<() => void>;
@@ -102,6 +115,11 @@ export interface ClipboardApi {
    */
   unlock(): Promise<LockStatus>;
   lockNow(): Promise<LockStatus>;
+  /**
+   * Starts over with a new Secure Enclave key, after `unlock` rejected with
+   * `KEY_LOST_ERROR`: the old history is deleted. Rejected otherwise.
+   */
+  resetHistory(): Promise<LockStatus>;
   /** The history locked or unlocked (also when the screen locks, or the Mac sleeps). */
   onLockChanged(handler: (status: LockStatus) => void): Promise<() => void>;
 }
