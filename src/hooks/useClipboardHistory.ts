@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { clipboard } from "../lib/clipboard";
-import type { ClipEntry } from "../lib/types";
+import { type ClipEntry, isLockedError } from "../lib/types";
 
 export type Fresh = { id: number; capturedAt: number };
 
@@ -13,14 +13,26 @@ export function upsert(entries: ClipEntry[], entry: ClipEntry): ClipEntry[] {
 /**
  * The history from Rust, kept up to date by the capture events.
  * `fresh` is the last entry that arrived, to animate it.
+ *
+ * While `locked`, Rust refuses to hand the history out: nothing is kept here
+ * (no entry stays in memory or in the DOM), and everything is loaded again
+ * once it unlocks.
  */
-export function useClipboardHistory() {
+export function useClipboardHistory(locked: boolean) {
   const [entries, setEntries] = useState<ClipEntry[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fresh, setFresh] = useState<Fresh | null>(null);
 
   useEffect(() => {
+    if (locked) {
+      setEntries([]);
+      setLoaded(false);
+      setError(null);
+      setFresh(null);
+      return;
+    }
+
     let active = true;
     const stops: (() => void)[] = [];
     const keep = (stop: () => void) => {
@@ -46,7 +58,7 @@ export function useClipboardHistory() {
             if (active) setEntries(history);
           })
           .catch((err: unknown) => {
-            if (active) setError(String(err));
+            if (active && !isLockedError(err)) setError(String(err));
           });
       })
       .then(keep);
@@ -63,14 +75,15 @@ export function useClipboardHistory() {
         setLoaded(true);
       })
       .catch((err: unknown) => {
-        if (active) setError(String(err));
+        // "locked" is the lock event arriving first: the lock screen takes over.
+        if (active && !isLockedError(err)) setError(String(err));
       });
 
     return () => {
       active = false;
       stops.forEach((stop) => stop());
     };
-  }, []);
+  }, [locked]);
 
   return { entries, loaded, error, fresh };
 }

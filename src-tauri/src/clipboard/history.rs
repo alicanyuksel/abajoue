@@ -4,6 +4,9 @@
 //! The store stays small even if the app is never quit: an entry expires once
 //! it has not been copied for the retention period (a week at most), and the
 //! history never holds more than [`MAX_ENTRIES`].
+//!
+//! It also keeps the list of apps whose copies are never recorded, and drops
+//! any text entry that holds a secret each time it is opened.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -16,7 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
+use super::secrets;
 use super::{Capture, Captured};
+use crate::lock::LockAfter;
 
 /// Oldest entries (and their image files) are dropped past this count.
 pub const MAX_ENTRIES: usize = 200;
@@ -30,8 +35,11 @@ const DB_FILE: &str = "history.sqlite3";
 const WAL_FILE: &str = "history.sqlite3-wal";
 const IMAGES_DIR: &str = "images";
 const RETENTION_KEY: &str = "retention_days";
+const LOCK_AFTER_KEY: &str = "lock_after";
 
-const SCHEMA: &str = "
+/// Version 1 of the schema. Never edited: the next versions are migrations on
+/// top of it, since users already have a history in this shape.
+const SCHEMA_V1: &str = "
     CREATE TABLE entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         -- FNV-1a of the kind and the content: copying the same thing again
@@ -56,7 +64,30 @@ const SCHEMA: &str = "
         value TEXT NOT NULL
     ) STRICT;
 ";
-const SCHEMA_VERSION: i32 = 1;
+/// Version 2: apps whose copies are never kept. Seeded once, by the migration
+/// (see [`DEFAULT_IGNORED_APPS`]), so an app the user removes stays removed.
+const SCHEMA_V2: &str = "
+    CREATE TABLE ignored_apps (
+        bundle_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL
+    ) STRICT;
+";
+const SCHEMA_VERSION: i32 = 2;
+
+/// Password managers, ignored out of the box: `(bundle id, name)`. Added to
+/// the list when the database is migrated to version 2, then the user's to
+/// edit.
+pub const DEFAULT_IGNORED_APPS: [(&str, &str); 9] = [
+    ("com.nordsec.nordpass", "NordPass"),
+    ("com.apple.Passwords", "Mots de passe"),
+    ("com.apple.keychainaccess", "Trousseaux d'accès"),
+    ("com.1password.1password", "1Password"),
+    ("com.agilebits.onepassword7", "1Password 7"),
+    ("com.bitwarden.desktop", "Bitwarden"),
+    ("org.keepassxc.keepassxc", "KeePassXC"),
+    ("me.proton.pass.electron", "Proton Pass"),
+    ("in.sinew.Enpass-Desktop", "Enpass"),
+];
 
 const COLUMNS: &str =
     "id, kind, text, image_file, width, height, bytes, source_app, source_bundle_id, captured_at";
@@ -103,11 +134,22 @@ pub struct Stats {
     pub disk_bytes: u64,
 }
 
+/// An app whose copies are never kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredApp {
+    pub bundle_id: String,
+    /// What the settings panel shows.
+    pub name: String,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Db(rusqlite::Error),
     Io(io::Error),
     InvalidRetention(u32),
+    /// An app to ignore needs a bundle identifier.
+    EmptyBundleId,
 }
 
 impl fmt::Display for Error {
@@ -121,6 +163,7 @@ impl fmt::Display for Error {
                     "{days} days is not a retention choice ({RETENTION_CHOICES:?})"
                 )
             }
+            Self::EmptyBundleId => write!(f, "an app needs a bundle identifier"),
         }
     }
 }
@@ -149,7 +192,7 @@ pub struct History {
 
 impl History {
     /// Opens (or creates) the history in `dir`, then drops what expired
-    /// while the app was not running.
+    /// while the app was not running, and any text that holds a secret.
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_at(dir, now_ms())
     }
@@ -177,6 +220,12 @@ impl History {
             conn: Mutex::new(conn),
         };
         history.sweep()?;
+        // On every open, not once: a pattern added in a later version also
+        // cleans what earlier versions kept.
+        let secrets = history.purge_secrets()?;
+        if secrets > 0 {
+            log::warn!("{secrets} entries holding a secret removed from the history");
+        }
         history.purge_expired_at(now)?;
         Ok(history)
     }
@@ -333,8 +382,7 @@ impl History {
     pub fn clear(&self) -> Result<usize> {
         let conn = self.lock();
         let removed = conn.execute("DELETE FROM entries", [])?;
-        // The deleted content must not linger in the write-ahead log either.
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        forget_deleted(&conn)?;
         drop(conn);
 
         for file in fs::read_dir(&self.images_dir)? {
@@ -344,6 +392,101 @@ impl History {
             }
         }
         Ok(removed)
+    }
+
+    /// The apps whose copies are never kept, sorted by name.
+    pub fn ignored_apps(&self) -> Result<Vec<IgnoredApp>> {
+        let conn = self.lock();
+        let mut apps = conn
+            .prepare("SELECT bundle_id, name FROM ignored_apps")?
+            .query_map([], |row| {
+                Ok(IgnoredApp {
+                    bundle_id: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        apps.sort_by_cached_key(|app| (app.name.to_lowercase(), app.bundle_id.clone()));
+        Ok(apps)
+    }
+
+    /// Whether what `bundle_id` copies must be dropped.
+    pub fn is_ignored(&self, bundle_id: &str) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM ignored_apps WHERE bundle_id = ?1)",
+            [bundle_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Stops keeping what `bundle_id` copies, and deletes what it already
+    /// copied (image files included, nothing left in the database file).
+    /// Returns how many entries were deleted.
+    pub fn ignore_app(&self, bundle_id: &str, name: &str) -> Result<usize> {
+        let bundle_id = bundle_id.trim();
+        if bundle_id.is_empty() {
+            return Err(Error::EmptyBundleId);
+        }
+        let name = match name.trim() {
+            "" => bundle_id,
+            name => name,
+        };
+
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO ignored_apps (bundle_id, name) VALUES (?1, ?2)
+             ON CONFLICT (bundle_id) DO UPDATE SET name = excluded.name",
+            params![bundle_id, name],
+        )?;
+        let removed = delete_returning_files(
+            &tx,
+            "DELETE FROM entries WHERE source_bundle_id = ?1 RETURNING image_file",
+            [bundle_id],
+        )?;
+        tx.commit()?;
+        if !removed.is_empty() {
+            forget_deleted(&conn)?;
+        }
+        drop(conn);
+
+        let count = removed.len();
+        self.remove_files(removed.into_iter().flatten());
+        Ok(count)
+    }
+
+    /// Keeps what `bundle_id` copies again. What it copied while ignored is
+    /// gone for good.
+    pub fn unignore_app(&self, bundle_id: &str) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM ignored_apps WHERE bundle_id = ?1", [bundle_id])?;
+        Ok(())
+    }
+
+    /// Deletes the text entries in which a secret is found. Returns how many.
+    fn purge_secrets(&self) -> Result<usize> {
+        let mut conn = self.lock();
+        let leaking: Vec<i64> = conn
+            .prepare("SELECT id, text FROM entries WHERE kind = 'text'")?
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, text)| secrets::detect(text).is_some())
+            .map(|(id, _)| id)
+            .collect();
+        if leaking.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = conn.transaction()?;
+        for id in &leaking {
+            tx.execute("DELETE FROM entries WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        forget_deleted(&conn)?;
+        Ok(leaking.len())
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -447,14 +590,69 @@ impl History {
     }
 }
 
+/// The Touch ID lock setting (see `crate::lock`), in the same table as the retention.
+impl History {
+    /// What is saved, or the default when nothing valid is.
+    pub fn lock_after(&self) -> Result<LockAfter> {
+        let value: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [LOCK_AFTER_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .and_then(|key| LockAfter::from_key(&key))
+            .unwrap_or(LockAfter::DEFAULT))
+    }
+
+    pub fn set_lock_after(&self, after: LockAfter) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![LOCK_AFTER_KEY, after.key()],
+        )?;
+        Ok(())
+    }
+}
+
+/// Brings the database to [`SCHEMA_VERSION`], from nothing (a new install) or
+/// from any older version, keeping what it holds. All or nothing.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
-    conn.execute_batch(&format!(
-        "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-    ))
+
+    let tx = conn.unchecked_transaction()?;
+    if version < 1 {
+        tx.execute_batch(SCHEMA_V1)?;
+    }
+    if version < 2 {
+        tx.execute_batch(SCHEMA_V2)?;
+        for (bundle_id, name) in DEFAULT_IGNORED_APPS {
+            tx.execute(
+                "INSERT INTO ignored_apps (bundle_id, name) VALUES (?1, ?2)",
+                [bundle_id, name],
+            )?;
+            // What earlier versions kept from these apps goes too. Their
+            // image files no longer have a row: `sweep` deletes them next.
+            tx.execute(
+                "DELETE FROM entries WHERE source_bundle_id = ?1",
+                [bundle_id],
+            )?;
+        }
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()
+}
+
+/// Folds the write-ahead log into the database and empties it: deleted
+/// content (zeroed in the database by `secure_delete`) must not linger in
+/// the log either.
+fn forget_deleted(conn: &Connection) -> rusqlite::Result<()> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
 }
 
 /// Runs a `DELETE … RETURNING image_file` and collects the file names
@@ -549,6 +747,93 @@ mod tests {
             source_app: None,
             source_bundle_id: None,
         }
+    }
+
+    fn text_from(s: &str, bundle_id: &str) -> Capture {
+        Capture {
+            source_bundle_id: Some(bundle_id.into()),
+            ..text(s)
+        }
+    }
+
+    fn image_from(bytes: &[u8], bundle_id: &str) -> Capture {
+        Capture {
+            source_bundle_id: Some(bundle_id.into()),
+            ..image(bytes)
+        }
+    }
+
+    /// Made up at run time: a realistic key written out in the source would
+    /// be flagged by secret scanners.
+    fn fake_token() -> String {
+        format!("ghp_{}", "a1B2".repeat(9))
+    }
+
+    /// Everything the history leaves on disk besides images, as one blob.
+    fn disk_content(dir: &Path) -> Vec<u8> {
+        [DB_FILE, WAL_FILE, "history.sqlite3-shm"]
+            .iter()
+            .filter_map(|file| fs::read(dir.join(file)).ok())
+            .flatten()
+            .collect()
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    /// A database as version 1 of Abajoue left it: a text, an image, a
+    /// retention of 3 days, and no `ignored_apps` table.
+    fn write_v1_database(dir: &Path) {
+        fs::create_dir_all(dir.join(IMAGES_DIR)).unwrap();
+        fs::write(
+            dir.join(IMAGES_DIR).join("0000000000000002.png"),
+            b"old png",
+        )
+        .unwrap();
+        let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+        conn.execute_batch("PRAGMA auto_vacuum = FULL; PRAGMA journal_mode = WAL;")
+            .unwrap();
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 1; COMMIT;"
+        ))
+        .unwrap();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO entries (hash, kind, text, source_app, source_bundle_id, captured_at)
+             VALUES (1, 'text', 'my old history', 'Notes', 'com.apple.Notes', ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (hash, kind, image_file, width, height, bytes, captured_at)
+             VALUES (2, 'image', '0000000000000002.png', 2, 1, 7, ?1)",
+            [now - 1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('retention_days', '3')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn user_version(history: &History) -> i32 {
+        history
+            .lock()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn ignored_ids(history: &History) -> Vec<String> {
+        history
+            .ignored_apps()
+            .unwrap()
+            .into_iter()
+            .map(|app| app.bundle_id)
+            .collect()
     }
 
     fn texts(history: &History) -> Vec<String> {
@@ -721,6 +1006,49 @@ mod tests {
     }
 
     #[test]
+    fn lock_defaults_to_ten_minutes_and_the_choice_survives_a_restart() {
+        let dir = TempDir::new("lock-after");
+        let history = History::open(&dir.0).unwrap();
+        assert_eq!(history.lock_after().unwrap(), LockAfter::Min10);
+
+        for choice in LockAfter::CHOICES {
+            history.set_lock_after(choice).unwrap();
+            assert_eq!(history.lock_after().unwrap(), choice);
+        }
+        history.set_lock_after(LockAfter::Off).unwrap();
+        drop(history);
+        assert_eq!(
+            History::open(&dir.0).unwrap().lock_after().unwrap(),
+            LockAfter::Off
+        );
+    }
+
+    #[test]
+    fn an_unknown_stored_lock_choice_falls_back_to_the_default() {
+        let dir = TempDir::new("lock-after-garbage");
+        let history = History::open(&dir.0).unwrap();
+        history
+            .lock()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, 'whenever')",
+                [LOCK_AFTER_KEY],
+            )
+            .unwrap();
+        // Never "off" by accident: an unreadable value asks for Touch ID.
+        assert_eq!(history.lock_after().unwrap(), LockAfter::DEFAULT);
+    }
+
+    #[test]
+    fn the_lock_and_the_retention_settings_do_not_touch_each_other() {
+        let dir = TempDir::new("lock-and-retention");
+        let history = History::open(&dir.0).unwrap();
+        history.set_lock_after(LockAfter::Always).unwrap();
+        history.set_retention_days(3).unwrap();
+        assert_eq!(history.lock_after().unwrap(), LockAfter::Always);
+        assert_eq!(history.retention_days().unwrap(), 3);
+    }
+
+    #[test]
     fn clear_empties_everything() {
         let dir = TempDir::new("clear");
         let history = History::open(&dir.0).unwrap();
@@ -799,6 +1127,302 @@ mod tests {
                 height: 1
             })
         );
+    }
+
+    #[test]
+    fn a_new_database_comes_with_the_default_ignored_apps() {
+        let dir = TempDir::new("ignored-fresh");
+        let history = History::open(&dir.0).unwrap();
+
+        assert_eq!(user_version(&history), SCHEMA_VERSION);
+        let names: Vec<_> = history
+            .ignored_apps()
+            .unwrap()
+            .into_iter()
+            .map(|app| app.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "1Password",
+                "1Password 7",
+                "Bitwarden",
+                "Enpass",
+                "KeePassXC",
+                "Mots de passe",
+                "NordPass",
+                "Proton Pass",
+                "Trousseaux d'accès",
+            ]
+        );
+        for (bundle_id, _) in DEFAULT_IGNORED_APPS {
+            assert!(history.is_ignored(bundle_id).unwrap(), "{bundle_id}");
+        }
+        assert!(!history.is_ignored("com.apple.Notes").unwrap());
+        assert!(!history.is_ignored("").unwrap());
+    }
+
+    #[test]
+    fn opening_a_version_1_database_adds_the_ignored_apps_and_keeps_the_history() {
+        let dir = TempDir::new("ignored-v1");
+        write_v1_database(&dir.0);
+
+        let history = History::open(&dir.0).unwrap();
+
+        assert_eq!(user_version(&history), 2);
+        assert_eq!(
+            history.ignored_apps().unwrap().len(),
+            DEFAULT_IGNORED_APPS.len()
+        );
+        assert!(history.is_ignored("com.nordsec.nordpass").unwrap());
+        // What the user had is still there.
+        let entries = history.list().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(texts(&history), ["my old history"]);
+        assert_eq!(fs::read(image_path(&entries[1])).unwrap(), b"old png");
+        assert_eq!(history.retention_days().unwrap(), 3);
+        // And it is a working database: new copies go in.
+        history.record(text("new")).unwrap();
+        assert_eq!(history.list().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn upgrading_drops_what_password_managers_copied_before() {
+        let dir = TempDir::new("ignored-v1-cleanup");
+        write_v1_database(&dir.0);
+        fs::write(
+            dir.0.join(IMAGES_DIR).join("0000000000000003.png"),
+            b"secret screenshot",
+        )
+        .unwrap();
+        let conn = Connection::open(dir.0.join(DB_FILE)).unwrap();
+        conn.execute(
+            "INSERT INTO entries (hash, kind, text, source_app, source_bundle_id, captured_at)
+             VALUES (3, 'text', 'hunter2', 'NordPass', 'com.nordsec.nordpass', ?1)",
+            [now_ms()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (hash, kind, image_file, width, height, bytes, source_bundle_id, captured_at)
+             VALUES (4, 'image', '0000000000000003.png', 2, 1, 17, 'com.apple.Passwords', ?1)",
+            [now_ms()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let history = History::open(&dir.0).unwrap();
+
+        assert_eq!(texts(&history), ["my old history"]);
+        assert_eq!(history.list().unwrap().len(), 2);
+        assert!(!dir.0.join(IMAGES_DIR).join("0000000000000003.png").exists());
+    }
+
+    #[test]
+    fn a_removed_default_app_does_not_come_back() {
+        for from_v1 in [false, true] {
+            let dir = TempDir::new(&format!("ignored-removed-{from_v1}"));
+            if from_v1 {
+                write_v1_database(&dir.0);
+            }
+            let history = History::open(&dir.0).unwrap();
+            history.unignore_app("com.nordsec.nordpass").unwrap();
+            assert!(!history.is_ignored("com.nordsec.nordpass").unwrap());
+            drop(history);
+
+            let reopened = History::open(&dir.0).unwrap();
+            assert!(!reopened.is_ignored("com.nordsec.nordpass").unwrap());
+            assert_eq!(
+                reopened.ignored_apps().unwrap().len(),
+                DEFAULT_IGNORED_APPS.len() - 1
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_migration_changes_nothing() {
+        let dir = TempDir::new("ignored-atomic");
+        write_v1_database(&dir.0);
+        let conn = Connection::open(dir.0.join(DB_FILE)).unwrap();
+        // In the way of version 2's table.
+        conn.execute_batch("CREATE TABLE ignored_apps (oops TEXT)")
+            .unwrap();
+
+        assert!(migrate(&conn).is_err());
+
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn ignoring_an_app_deletes_what_it_copied_and_nothing_else() {
+        let dir = TempDir::new("ignore-app");
+        let history = History::open(&dir.0).unwrap();
+        let kept = history.record(text("from notes")).unwrap();
+        let kept_shot = history
+            .record(image_from(b"notes shot", "com.apple.Notes"))
+            .unwrap();
+        history
+            .record(text_from("typed in the vault", "com.example.vault"))
+            .unwrap();
+        history
+            .record(text_from("another vault note", "com.example.vault"))
+            .unwrap();
+        let vault_shot = history
+            .record(image_from(b"vault shot", "com.example.vault"))
+            .unwrap();
+        assert!(!history.is_ignored("com.example.vault").unwrap());
+        assert!(contains(&disk_content(&dir.0), "typed in the vault"));
+
+        let removed = history.ignore_app("com.example.vault", "Vault").unwrap();
+
+        assert_eq!(removed, 3);
+        assert!(history.is_ignored("com.example.vault").unwrap());
+        assert!(history.ignored_apps().unwrap().contains(&IgnoredApp {
+            bundle_id: "com.example.vault".into(),
+            name: "Vault".into()
+        }));
+        let ids: Vec<_> = history.list().unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(ids, [kept_shot.id, kept.id]);
+        assert!(!image_path(&vault_shot).exists());
+        assert!(image_path(&kept_shot).exists());
+        // Nothing of it stays in the database file or its log.
+        let disk = disk_content(&dir.0);
+        assert!(!contains(&disk, "typed in the vault"));
+        assert!(!contains(&disk, "another vault note"));
+        assert!(contains(&disk, "from notes"));
+    }
+
+    #[test]
+    fn ignoring_an_app_again_renames_it_and_removes_nothing() {
+        let dir = TempDir::new("ignore-twice");
+        let history = History::open(&dir.0).unwrap();
+
+        assert_eq!(history.ignore_app("com.example.vault", "Vault").unwrap(), 0);
+        assert_eq!(
+            history
+                .ignore_app("com.example.vault", "Coffre-fort")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            history.ignore_app("com.example.other", "  ").unwrap(),
+            0,
+            "a blank name falls back to the bundle id"
+        );
+
+        let apps = history.ignored_apps().unwrap();
+        assert!(apps.iter().any(|a| a.name == "Coffre-fort"));
+        assert!(apps.iter().any(|a| a.name == "com.example.other"));
+        assert_eq!(
+            apps.iter()
+                .filter(|a| a.bundle_id == "com.example.vault")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_ignored_app_can_be_kept_again() {
+        let dir = TempDir::new("unignore");
+        let history = History::open(&dir.0).unwrap();
+        history
+            .record(text_from("old", "com.example.vault"))
+            .unwrap();
+        history.ignore_app("com.example.vault", "Vault").unwrap();
+
+        history.unignore_app("com.example.vault").unwrap();
+        // Unknown apps are not an error.
+        history.unignore_app("com.example.never-ignored").unwrap();
+
+        assert!(!history.is_ignored("com.example.vault").unwrap());
+        assert!(!ignored_ids(&history).contains(&"com.example.vault".to_owned()));
+        // What was deleted stays deleted.
+        assert!(history.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_app_to_ignore_needs_a_bundle_id() {
+        let dir = TempDir::new("ignore-empty");
+        let history = History::open(&dir.0).unwrap();
+        history.record(text("kept")).unwrap();
+
+        for bundle_id in ["", "   "] {
+            assert!(matches!(
+                history.ignore_app(bundle_id, "Nothing"),
+                Err(Error::EmptyBundleId)
+            ));
+        }
+        assert_eq!(
+            history.ignored_apps().unwrap().len(),
+            DEFAULT_IGNORED_APPS.len()
+        );
+        assert_eq!(history.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opening_removes_the_texts_that_hold_a_secret() {
+        let dir = TempDir::new("secrets");
+        let history = History::open(&dir.0).unwrap();
+        let token = fake_token();
+        history.record(text("a normal copy")).unwrap();
+        history
+            .record(text(&format!("# prod\nAPI_KEY={token}\nPORT=8080")))
+            .unwrap();
+        history
+            .record(text(&format!(
+                "{}://app:{}@db:5432/prod",
+                "postgres", "hunter2"
+            )))
+            .unwrap();
+        let shot = history.record(image(b"a screenshot")).unwrap();
+        assert_eq!(history.list().unwrap().len(), 4);
+        drop(history);
+        // It is on disk, as earlier versions would have left it.
+        assert!(contains(&disk_content(&dir.0), &token));
+
+        let history = History::open(&dir.0).unwrap();
+
+        assert_eq!(texts(&history), ["a normal copy"]);
+        assert_eq!(history.list().unwrap().len(), 2);
+        assert!(image_path(&shot).exists());
+        let disk = disk_content(&dir.0);
+        assert!(!contains(&disk, &token));
+        assert!(!contains(&disk, "hunter2"));
+        assert!(contains(&disk, "a normal copy"));
+    }
+
+    #[test]
+    fn secrets_are_looked_for_on_every_open() {
+        let dir = TempDir::new("secrets-every-open");
+        let history = History::open(&dir.0).unwrap();
+        history.record(text("fine")).unwrap();
+        drop(history);
+        assert_eq!(texts(&History::open(&dir.0).unwrap()), ["fine"]);
+
+        // A secret that slipped in between two launches goes at the next one.
+        let history = History::open(&dir.0).unwrap();
+        history.record(text(&fake_token())).unwrap();
+        assert_eq!(history.list().unwrap().len(), 2);
+        drop(history);
+
+        assert_eq!(texts(&History::open(&dir.0).unwrap()), ["fine"]);
+    }
+
+    #[test]
+    fn ignored_apps_serialize_for_the_frontend() {
+        let dir = TempDir::new("ignored-json");
+        let history = History::open(&dir.0).unwrap();
+        let json = serde_json::to_value(history.ignored_apps().unwrap()).unwrap();
+
+        assert_eq!(json[0]["bundleId"], "com.1password.1password");
+        assert_eq!(json[0]["name"], "1Password");
+        assert!(json[0].get("bundle_id").is_none());
     }
 
     #[test]

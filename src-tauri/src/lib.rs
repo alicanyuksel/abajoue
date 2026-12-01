@@ -1,4 +1,7 @@
+#[cfg(target_os = "macos")]
+mod backup;
 mod clipboard;
+mod lock;
 #[cfg(target_os = "macos")]
 mod paste;
 mod popup;
@@ -8,11 +11,17 @@ mod tray;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 
-use clipboard::{ClipEntry, History, RETENTION_CHOICES, Stats};
+use clipboard::{ClipEntry, History, IgnoredApp, RETENTION_CHOICES, RunningApp, Stats};
+use lock::{Lock, LockAfter, Status};
 
-/// Clipboard history, newest first.
+/// Clipboard history, newest first. Fails while the history is locked, like
+/// every command below that reads or changes it or the settings.
 #[tauri::command]
-fn get_history(history: State<'_, History>) -> Result<Vec<ClipEntry>, String> {
+fn get_history(
+    history: State<'_, History>,
+    lock: State<'_, Lock>,
+) -> Result<Vec<ClipEntry>, String> {
+    lock.require_unlocked()?;
     history.list().map_err(|err| err.to_string())
 }
 
@@ -22,7 +31,12 @@ fn get_history(history: State<'_, History>) -> Result<Vec<ClipEntry>, String> {
 struct Settings {
     retention_days: u32,
     retention_choices: [u32; 3],
+    /// When the Touch ID lock applies: one of `lock_choices`.
+    lock_after: LockAfter,
+    lock_choices: [LockAfter; 5],
     stats: Stats,
+    /// Apps whose copies are never kept, sorted by name.
+    ignored_apps: Vec<IgnoredApp>,
     /// `CFBundleShortVersionString`, set from the git tag by the release workflow.
     version: String,
     /// `CFBundleVersion`.
@@ -33,14 +47,22 @@ fn settings(app: &AppHandle, history: &History) -> Result<Settings, String> {
     Ok(Settings {
         retention_days: history.retention_days().map_err(|err| err.to_string())?,
         retention_choices: RETENTION_CHOICES,
+        lock_after: history.lock_after().map_err(|err| err.to_string())?,
+        lock_choices: LockAfter::CHOICES,
         stats: history.stats().map_err(|err| err.to_string())?,
+        ignored_apps: history.ignored_apps().map_err(|err| err.to_string())?,
         version: app.package_info().version.to_string(),
         build: app.config().bundle.macos.bundle_version.clone(),
     })
 }
 
 #[tauri::command]
-fn get_settings(app: AppHandle, history: State<'_, History>) -> Result<Settings, String> {
+fn get_settings(
+    app: AppHandle,
+    history: State<'_, History>,
+    lock: State<'_, Lock>,
+) -> Result<Settings, String> {
+    lock.require_unlocked()?;
     settings(&app, &history)
 }
 
@@ -50,8 +72,10 @@ fn get_settings(app: AppHandle, history: State<'_, History>) -> Result<Settings,
 fn set_retention(
     app: AppHandle,
     history: State<'_, History>,
+    lock: State<'_, Lock>,
     days: u32,
 ) -> Result<Settings, String> {
+    lock.require_unlocked()?;
     let removed = history
         .set_retention_days(days)
         .map_err(|err| err.to_string())?;
@@ -62,20 +86,111 @@ fn set_retention(
     settings(&app, &history)
 }
 
+/// Chooses when the history locks: `after` is the key of one of
+/// `LockAfter::CHOICES`.
+#[tauri::command]
+fn set_lock_after(
+    app: AppHandle,
+    history: State<'_, History>,
+    lock: State<'_, Lock>,
+    after: String,
+) -> Result<Settings, String> {
+    lock.require_unlocked()?;
+    let after =
+        LockAfter::from_key(&after).ok_or_else(|| format!("{after:?} is not a lock choice"))?;
+    history
+        .set_lock_after(after)
+        .map_err(|err| err.to_string())?;
+    log::info!("lock set to {}", after.key());
+    lock::apply_policy(&app, after);
+    settings(&app, &history)
+}
+
+/// Whether the history is locked right now.
+#[tauri::command]
+fn lock_state(app: AppHandle) -> Status {
+    lock::status(&app)
+}
+
+/// Asks for Touch ID (or the Mac password, or an Apple Watch) and unlocks
+/// the history. Resolves once the user answered, with the state afterwards:
+/// still locked if they cancelled. Rejects with a message to show if
+/// authentication is not possible.
+#[tauri::command]
+async fn unlock(app: AppHandle) -> Result<Status, String> {
+    lock::unlock(&app).await
+}
+
+/// Locks the history now.
+#[tauri::command]
+fn lock_now(app: AppHandle) -> Status {
+    lock::lock_now(&app, "requested")
+}
+
 /// Empties the history, image files included. The clipboard itself is left alone.
 #[tauri::command]
-fn clear_history(app: AppHandle, history: State<'_, History>) -> Result<Settings, String> {
+fn clear_history(
+    app: AppHandle,
+    history: State<'_, History>,
+    lock: State<'_, Lock>,
+) -> Result<Settings, String> {
+    lock.require_unlocked()?;
     let removed = history.clear().map_err(|err| err.to_string())?;
     log::info!("history cleared, {removed} entries removed");
     clipboard::notify_changed(&app);
     settings(&app, &history)
 }
 
+/// Stops keeping what an app copies, and deletes what it already copied.
+#[tauri::command]
+fn ignore_app(
+    app: AppHandle,
+    history: State<'_, History>,
+    lock: State<'_, Lock>,
+    bundle_id: String,
+    name: String,
+) -> Result<Settings, String> {
+    lock.require_unlocked()?;
+    let removed = history
+        .ignore_app(&bundle_id, &name)
+        .map_err(|err| err.to_string())?;
+    log::info!("{bundle_id} is now ignored, {removed} entries removed");
+    if removed > 0 {
+        clipboard::notify_changed(&app);
+    }
+    settings(&app, &history)
+}
+
+/// Keeps what an app copies again. What it copied while ignored stays gone.
+#[tauri::command]
+fn unignore_app(
+    app: AppHandle,
+    history: State<'_, History>,
+    lock: State<'_, Lock>,
+    bundle_id: String,
+) -> Result<Settings, String> {
+    lock.require_unlocked()?;
+    history
+        .unignore_app(&bundle_id)
+        .map_err(|err| err.to_string())?;
+    log::info!("{bundle_id} is not ignored anymore");
+    settings(&app, &history)
+}
+
+/// The regular apps running now that could be ignored: not Abajoue, not the
+/// ones already ignored, sorted by name.
+#[tauri::command]
+fn running_apps(app: AppHandle, lock: State<'_, Lock>) -> Result<Vec<RunningApp>, String> {
+    lock.require_unlocked()?;
+    clipboard::running_apps(&app)
+}
+
 /// Puts an entry back on the clipboard and closes the popup. With `paste`,
 /// also pastes it into the app the user came from (needs Accessibility;
 /// without it, the entry is only copied and macOS asks for the permission).
 #[tauri::command]
-fn copy_entry(app: AppHandle, id: i64, paste: bool) -> Result<(), String> {
+fn copy_entry(app: AppHandle, lock: State<'_, Lock>, id: i64, paste: bool) -> Result<(), String> {
+    lock.require_unlocked()?;
     clipboard::copy_entry(&app, id)?;
     #[cfg(target_os = "macos")]
     let paste = paste && paste::is_allowed();
@@ -115,7 +230,13 @@ pub fn run() {
             if let Ok(cache) = app.path().app_cache_dir() {
                 let _ = std::fs::remove_dir_all(cache.join("images"));
             }
-            let history = History::open(&app.path().app_data_dir()?)?;
+            let data_dir = app.path().app_data_dir()?;
+            let history = History::open(&data_dir)?;
+            // Copies must not live on in backups after they leave the history.
+            #[cfg(target_os = "macos")]
+            if let Err(err) = backup::exclude_from_backups(&data_dir) {
+                log::error!("could not exclude the history from Time Machine: {err}");
+            }
             if let Ok(stats) = history.stats() {
                 log::info!(
                     "history loaded: {} texts, {} images, {} KB on disk",
@@ -125,6 +246,8 @@ pub fn run() {
                 );
             }
             app.manage(history);
+            // Before the watcher, which asks whether the history is locked.
+            lock::setup(app.handle())?;
             clipboard::spawn_watcher(app.handle().clone())?;
             clipboard::spawn_janitor(app.handle().clone())?;
             popup::setup(app.handle())?;
@@ -148,7 +271,14 @@ pub fn run() {
             hide_popup,
             get_settings,
             set_retention,
-            clear_history
+            set_lock_after,
+            clear_history,
+            ignore_app,
+            unignore_app,
+            running_apps,
+            lock_state,
+            unlock,
+            lock_now
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

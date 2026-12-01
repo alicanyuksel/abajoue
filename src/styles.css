@@ -196,7 +196,7 @@ mark {
   color: var(--accent);
 }
 
-:is(.tool, .choice, .btn, .sheet-close):focus-visible {
+:is(.tool, .choice, .btn, .sheet-close, .chip-remove, .picker select):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -566,6 +566,78 @@ mark {
   line-height: 1.6;
 }
 
+/* ---------- Lock screen ---------- */
+
+/* Stands in for the tabs, the search and the list while the history is locked. */
+.lock {
+  grid-row: 2 / -1;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 8px;
+  min-height: 0;
+  padding: 24px 32px 40px;
+  text-align: center;
+  animation: reveal 400ms ease both;
+}
+
+.lock .empty-mark {
+  margin-bottom: 6px;
+  opacity: 0.9;
+}
+
+.lock h2 {
+  margin: 0;
+  font: 400 26px/1.1 var(--font-display);
+}
+
+.lock p {
+  max-width: 280px;
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.lock-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  margin-top: 14px;
+  padding: 0 22px;
+  font-size: 13.5px;
+}
+
+.lock-button[aria-busy="true"] {
+  opacity: 0.7;
+}
+
+.lock-icon {
+  flex: none;
+}
+
+.lock p.lock-error {
+  margin-top: 2px;
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+.lock p.lock-hint {
+  display: flex;
+  gap: 14px;
+  margin-top: 18px;
+  color: var(--ink-faint);
+  font: 10.5px var(--font-mono);
+}
+
+.lock-hint span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
 /* ---------- Settings sheet ---------- */
 
 /* Drops over everything below the title bar; the history waits behind it. */
@@ -576,10 +648,19 @@ mark {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
-  padding: 4px 18px 14px;
+  overscroll-behavior: contain;
+  padding: 4px 18px 16px;
   border-top: 1px solid var(--line);
   background: var(--bg);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
   animation: sheet-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* The sheet scrolls when its sections do not fit the popup: they keep their
+   height instead of squeezing into it. */
+.sheet > * {
+  flex-shrink: 0;
 }
 
 @keyframes sheet-in {
@@ -636,6 +717,105 @@ mark {
   line-height: 1.55;
 }
 
+/* A note that comes before what it explains. */
+.sheet-note-lead {
+  margin: 0 2px 12px;
+}
+
+/* Ignored apps: one pill each, with its own remove button. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 4px 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--ink);
+  font: 600 12px var(--font-ui);
+}
+
+.chip span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-remove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-faint);
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.chip-remove:hover {
+  background: var(--line-strong);
+  color: var(--ink);
+}
+
+/* Adding an app: a native list, so the keyboard works as everywhere else. */
+.picker {
+  position: relative;
+}
+
+.picker::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  width: 6px;
+  height: 6px;
+  border: solid var(--ink-soft);
+  border-width: 0 1.6px 1.6px 0;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+
+.picker select {
+  width: 100%;
+  height: 32px;
+  padding: 0 34px 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--ink);
+  font: 600 12.5px var(--font-ui);
+  appearance: none;
+  transition:
+    border-color 150ms ease,
+    opacity 150ms ease;
+}
+
+.picker select:hover:not(:disabled) {
+  border-color: var(--ink-faint);
+}
+
+.picker select:disabled {
+  opacity: 0.45;
+}
+
 /* Durations: the same pill track as the cheeks. */
 .choices {
   display: grid;
@@ -645,6 +825,21 @@ mark {
   border-radius: 999px;
   background: var(--bg-sunken);
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.06) inset;
+}
+
+/* Touch ID: five choices do not fit in one line of a 440 px popup. The two
+   modes share the first row, the three delays the second. */
+.choices-lock {
+  grid-template-columns: repeat(6, 1fr);
+  border-radius: 24px;
+}
+
+.choices-lock .choice:nth-child(-n + 2) {
+  grid-column: span 3;
+}
+
+.choices-lock .choice:nth-child(n + 3) {
+  grid-column: span 2;
 }
 
 .choice {
@@ -719,6 +914,17 @@ mark {
 
 .btn:hover {
   border-color: var(--ink-faint);
+}
+
+.btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.btn-primary:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 90%, var(--ink));
 }
 
 .btn:disabled {

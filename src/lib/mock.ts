@@ -1,4 +1,14 @@
-import type { ClipboardApi, ClipEntry, ImageEntry, Settings, TextEntry } from "./types";
+import {
+  type ClipboardApi,
+  type ClipEntry,
+  type IgnoredApp,
+  type ImageEntry,
+  LOCKED_ERROR,
+  type LockAfter,
+  type LockStatus,
+  type Settings,
+  type TextEntry,
+} from "./types";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -7,6 +17,56 @@ let lastId = 0;
 const listeners = new Set<(entry: ClipEntry) => void>();
 const changeListeners = new Set<() => void>();
 let retentionDays = 7;
+
+/** The defaults of `DEFAULT_IGNORED_APPS` in src-tauri/src/clipboard/history.rs. */
+let ignoredApps: IgnoredApp[] = [
+  { bundleId: "com.nordsec.nordpass", name: "NordPass" },
+  { bundleId: "com.apple.Passwords", name: "Mots de passe" },
+  { bundleId: "com.apple.keychainaccess", name: "Trousseaux d'accès" },
+  { bundleId: "com.1password.1password", name: "1Password" },
+  { bundleId: "com.agilebits.onepassword7", name: "1Password 7" },
+  { bundleId: "com.bitwarden.desktop", name: "Bitwarden" },
+  { bundleId: "org.keepassxc.keepassxc", name: "KeePassXC" },
+  { bundleId: "me.proton.pass.electron", name: "Proton Pass" },
+  { bundleId: "in.sinew.Enpass-Desktop", name: "Enpass" },
+];
+
+/** Apps "running" in the demo: the ones in the demo history, and a few more. */
+const demoApps: IgnoredApp[] = [
+  { bundleId: "company.thebrowser.Browser", name: "Arc" },
+  { bundleId: "com.apple.Terminal", name: "Terminal" },
+  { bundleId: "com.apple.mail", name: "Mail" },
+  { bundleId: "com.microsoft.VSCode", name: "Visual Studio Code" },
+  { bundleId: "com.figma.Desktop", name: "Figma" },
+  { bundleId: "com.apple.Safari", name: "Safari" },
+  { bundleId: "com.apple.Notes", name: "Notes" },
+  { bundleId: "com.tinyspeck.slackmacgap", name: "Slack" },
+  { bundleId: "com.nordsec.nordpass", name: "NordPass" },
+];
+
+const byName = (a: IgnoredApp, b: IgnoredApp) => a.name.localeCompare(b.name, "fr");
+
+// The Touch ID lock, simulated: like the real app, the demo starts locked.
+const LOCK_CHOICES: LockAfter[] = ["off", "always", "5min", "10min", "15min"];
+const lockListeners = new Set<(status: LockStatus) => void>();
+let lockAfter: LockAfter = "10min";
+let lockedNow = true;
+let authenticating = false;
+
+const isLocked = () => lockAfter !== "off" && lockedNow;
+
+function setLocked(next: boolean) {
+  const before = isLocked();
+  lockedNow = next;
+  if (isLocked() !== before) lockListeners.forEach((listener) => listener({ locked: isLocked() }));
+}
+
+/** Like the Rust commands: nothing about the history or the settings while locked. */
+function requireUnlocked() {
+  if (isLocked()) throw LOCKED_ERROR;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
 function text(value: string, sourceApp: string, sourceBundleId: string, ago: number): TextEntry {
   lastId += 1;
@@ -142,11 +202,14 @@ function settings(): Settings {
   return {
     retentionDays,
     retentionChoices: [1, 3, 7],
+    lockAfter,
+    lockChoices: LOCK_CHOICES,
     stats: {
       texts: entries.length - images.length,
       images: images.length,
       diskBytes: 64 * 1024 + textBytes + images.reduce((sum, e) => sum + e.bytes, 0),
     },
+    ignoredApps: [...ignoredApps].sort(byName),
     version: "démo",
     build: null,
   };
@@ -154,6 +217,7 @@ function settings(): Settings {
 
 export const mockClipboard: ClipboardApi = {
   async getHistory() {
+    requireUnlocked();
     return entries.map((entry) => ({ ...entry }));
   },
   async onCaptured(handler) {
@@ -164,6 +228,7 @@ export const mockClipboard: ClipboardApi = {
     };
   },
   async copyEntry(id, _paste) {
+    requireUnlocked();
     const entry = entries.find((e) => e.id === id);
     if (!entry) throw new Error(`no clipboard entry #${id}`);
     const touched = { ...entry, capturedAt: Date.now() };
@@ -178,9 +243,11 @@ export const mockClipboard: ClipboardApi = {
     };
   },
   async getSettings() {
+    requireUnlocked();
     return settings();
   },
   async setRetention(days) {
+    requireUnlocked();
     retentionDays = days;
     const cutoff = Date.now() - days * 24 * HOUR;
     const before = entries.length;
@@ -188,10 +255,64 @@ export const mockClipboard: ClipboardApi = {
     if (entries.length !== before) changeListeners.forEach((listener) => listener());
     return settings();
   },
+  async setLockAfter(after) {
+    requireUnlocked();
+    if (!LOCK_CHOICES.includes(after)) throw `${after} is not a lock choice`;
+    lockAfter = after;
+    return settings();
+  },
   async clearHistory() {
+    requireUnlocked();
     entries = [];
     changeListeners.forEach((listener) => listener());
     return settings();
+  },
+  async ignoreApp(bundleId, name) {
+    if (!ignoredApps.some((app) => app.bundleId === bundleId)) {
+      ignoredApps = [...ignoredApps, { bundleId, name }];
+    }
+    // What the app already copied goes too, like the real thing.
+    const before = entries.length;
+    entries = entries.filter((e) => e.sourceBundleId !== bundleId);
+    if (entries.length !== before) changeListeners.forEach((listener) => listener());
+    return settings();
+  },
+  async unignoreApp(bundleId) {
+    ignoredApps = ignoredApps.filter((app) => app.bundleId !== bundleId);
+    return settings();
+  },
+  async runningApps() {
+    const ignored = new Set(ignoredApps.map((app) => app.bundleId));
+    return demoApps.filter((app) => !ignored.has(app.bundleId)).sort(byName);
+  },
+  async lockState() {
+    return { locked: isLocked() };
+  },
+  async unlock() {
+    if (!isLocked()) return { locked: false };
+    // One prompt at a time, as in Rust.
+    if (authenticating) return { locked: true };
+    authenticating = true;
+    try {
+      await sleep(900);
+      const outcome = window.abajoueAuth ?? "ok";
+      if (outcome === "fail") throw "L'authentification a échoué.";
+      if (outcome === "ok") setLocked(false);
+      return { locked: isLocked() };
+    } finally {
+      authenticating = false;
+    }
+  },
+  async lockNow() {
+    setLocked(true);
+    return { locked: isLocked() };
+  },
+  async onLockChanged(handler) {
+    lockListeners.add(handler);
+    installDemoHelper();
+    return () => {
+      lockListeners.delete(handler);
+    };
   },
 };
 
@@ -199,6 +320,10 @@ declare global {
   interface Window {
     /** Demo only: simulates a new copy, from the browser console. */
     abajoueCapture?: (value?: string) => void;
+    /** Demo only: locks the history again (screen lock, sleep...). */
+    abajoueLock?: () => void;
+    /** Demo only: what the next Touch ID prompt does (default "ok"). */
+    abajoueAuth?: "ok" | "cancel" | "fail";
   }
 }
 
@@ -206,6 +331,8 @@ function installDemoHelper() {
   window.abajoueCapture = (value = "Nouvelle copie de démo") => {
     const entry = text(value, "Notes", "com.apple.Notes", 0);
     entries = [entry, ...entries];
-    emit(entry);
+    // Locked, the copy is kept but not sent: the list is reloaded on unlock.
+    if (!isLocked()) emit(entry);
   };
+  window.abajoueLock = () => setLocked(true);
 }
