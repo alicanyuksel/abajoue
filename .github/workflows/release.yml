@@ -1,0 +1,90 @@
+# Every push to main that changes the app ships a new release: version and
+# build number come from the git history (see scripts/release.mjs), the DMG is
+# built on Apple Silicon, signed ad hoc and attached to a GitHub release.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    # Docs, README images or CI-only changes do not make a new app.
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - "index.html"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "vite.config.ts"
+      - "tsconfig*.json"
+  # Manual run, from the Actions tab or `gh workflow run release.yml`.
+  workflow_dispatch:
+
+# Releases go out one at a time, in push order.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      # Actions are pinned to a commit: a moved tag cannot change what runs
+      # with write access to the repo.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history and the tags: the version is computed from them.
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Plan the version
+        id: plan
+        run: node scripts/release.mjs
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Test
+        run: |
+          pnpm build
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Build the app and the DMG
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          BUILD: ${{ steps.plan.outputs.build }}
+        run: |
+          config=$(printf '{"version":"%s","bundle":{"macOS":{"bundleVersion":"%s"}}}' "$VERSION" "$BUILD")
+          pnpm tauri build --bundles app,dmg --config "$config"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          NOTES: ${{ steps.plan.outputs.notes }}
+        run: |
+          dmg="src-tauri/target/release/bundle/dmg/Abajoue_${VERSION}_aarch64.dmg"
+          plist="src-tauri/target/release/bundle/macos/Abajoue.app/Contents/Info.plist"
+          echo "Built $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist") ($(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist"))"
+          printf -- '- SHA-256 of the DMG: `%s`\n' "$(shasum -a 256 "$dmg" | cut -d' ' -f1)" >> "$NOTES"
+          gh release create "$TAG" "$dmg" \
+            --target "$GITHUB_SHA" \
+            --title "Abajoue $VERSION" \
+            --notes-file "$NOTES"
