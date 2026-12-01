@@ -3,6 +3,7 @@ import {
   type ClipEntry,
   type IgnoredApp,
   type ImageEntry,
+  KEY_LOST_ERROR,
   LOCKED_ERROR,
   type LockAfter,
   type LockStatus,
@@ -47,19 +48,24 @@ const demoApps: IgnoredApp[] = [
 const byName = (a: IgnoredApp, b: IgnoredApp) => a.name.localeCompare(b.name, "fr");
 
 // The Touch ID lock, simulated: like the real app, the demo starts locked.
-const LOCK_CHOICES: LockAfter[] = ["off", "always", "5min", "10min", "15min"];
+const LOCK_CHOICES: LockAfter[] = ["always", "5min", "10min", "15min"];
 const lockListeners = new Set<(status: LockStatus) => void>();
 let lockAfter: LockAfter = "10min";
 let lockedNow = true;
 let authenticating = false;
+/** The last unlock found the key unusable: starting over is offered. */
+let keyLost = false;
 
-const isLocked = () => lockAfter !== "off" && lockedNow;
+const isLocked = () => lockedNow;
 
 function setLocked(next: boolean) {
   const before = isLocked();
   lockedNow = next;
   if (isLocked() !== before) lockListeners.forEach((listener) => listener({ locked: isLocked() }));
 }
+
+/** The pictures of the demo, by entry id: the real app serves them decrypted from Rust. */
+const pictures = new Map<number, string>();
 
 /** Like the Rust commands: nothing about the history or the settings while locked. */
 function requireUnlocked() {
@@ -92,10 +98,10 @@ function shot(
   ago: number,
 ): ImageEntry {
   lastId += 1;
+  pictures.set(lastId, fakeScreenshot(width, height, hue, layout));
   return {
     id: lastId,
     kind: "image",
-    path: fakeScreenshot(width, height, hue, layout),
     width,
     height,
     bytes: Math.round(width * height * 0.9),
@@ -235,7 +241,7 @@ export const mockClipboard: ClipboardApi = {
     entries = [touched, ...entries.filter((e) => e.id !== id)];
     emit(touched);
   },
-  imageSrc: (entry) => entry.path,
+  imageSrc: (entry) => pictures.get(entry.id) ?? "",
   async onChanged(handler) {
     changeListeners.add(handler);
     return () => {
@@ -297,7 +303,14 @@ export const mockClipboard: ClipboardApi = {
       await sleep(900);
       const outcome = window.abajoueAuth ?? "ok";
       if (outcome === "fail") throw "L'authentification a échoué.";
-      if (outcome === "ok") setLocked(false);
+      if (outcome === "keyLost") {
+        keyLost = true;
+        throw KEY_LOST_ERROR;
+      }
+      if (outcome === "ok") {
+        keyLost = false;
+        setLocked(false);
+      }
       return { locked: isLocked() };
     } finally {
       authenticating = false;
@@ -305,6 +318,14 @@ export const mockClipboard: ClipboardApi = {
   },
   async lockNow() {
     setLocked(true);
+    return { locked: isLocked() };
+  },
+  async resetHistory() {
+    // Like Rust: only once an unlock found the key unusable.
+    if (!isLocked() || !keyLost) throw "L'historique n'a pas besoin d'être réinitialisé.";
+    entries = [];
+    keyLost = false;
+    window.abajoueAuth = "ok";
     return { locked: isLocked() };
   },
   async onLockChanged(handler) {
@@ -322,8 +343,8 @@ declare global {
     abajoueCapture?: (value?: string) => void;
     /** Demo only: locks the history again (screen lock, sleep...). */
     abajoueLock?: () => void;
-    /** Demo only: what the next Touch ID prompt does (default "ok"). */
-    abajoueAuth?: "ok" | "cancel" | "fail";
+    /** Demo only: what the next Touch ID prompt does (default "ok"; "keyLost" offers starting over). */
+    abajoueAuth?: "ok" | "cancel" | "fail" | "keyLost";
   }
 }
 

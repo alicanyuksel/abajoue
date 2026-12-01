@@ -1,29 +1,17 @@
 //! Abajoue's icon in the macOS menu bar: a click opens the popup, a right
 //! click shows a small menu (open, settings, clear the history, lock, quit).
 
+use tauri::AppHandle;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Wry};
 
-use crate::lock::{self, Lock, LockAfter};
+use crate::lock;
 use crate::popup::{self, Panel};
 
 /// Hamster face, drawn as a template image (only alpha matters: macOS tints
 /// it for light and dark menu bars).
 const ICON: &[u8] = include_bytes!("../icons/tray.png");
-
-/// The "lock" menu item, kept to switch it off while the lock is off.
-struct LockItem(MenuItem<Wry>);
-
-/// Enables the "lock" item when the lock is on, since locking means nothing otherwise.
-pub fn sync_lock_item(app: &AppHandle, enabled: bool) {
-    if let Some(item) = app.try_state::<LockItem>()
-        && let Err(err) = item.0.set_enabled(enabled)
-    {
-        log::error!("could not update the lock menu item: {err}");
-    }
-}
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(
@@ -36,15 +24,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let settings = MenuItem::with_id(app, "settings", "Réglages…", true, None::<&str>)?;
     // Opens the popup on a confirmation: one stray click must not wipe a week of copies.
     let clear = MenuItem::with_id(app, "clear", "Vider l’historique…", true, None::<&str>)?;
-    // Locks the history now; moot while the lock is off.
-    let lock_enabled = app.state::<Lock>().policy() != LockAfter::Off;
-    let lock = MenuItem::with_id(
-        app,
-        "lock",
-        "Verrouiller l’historique",
-        lock_enabled,
-        None::<&str>,
-    )?;
+    // Locks the history now.
+    let lock = MenuItem::with_id(app, "lock", "Verrouiller l’historique", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quitter Abajoue", true, Some("CmdOrCtrl+Q"))?;
     let menu = Menu::with_items(
         app,
@@ -58,7 +39,6 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             &quit,
         ],
     )?;
-    app.manage(LockItem(lock));
 
     TrayIconBuilder::with_id("main")
         .icon_templated(Image::from_bytes(ICON)?)

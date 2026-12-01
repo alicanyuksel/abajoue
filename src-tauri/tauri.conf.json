@@ -23,13 +23,7 @@
       }
     ],
     "security": {
-      "csp": null,
-      "assetProtocol": {
-        "enable": true,
-        "scope": [
-          "$APPDATA/images/**"
-        ]
-      }
+      "csp": null
     }
   },
   "bundle": {
@@ -44,7 +38,8 @@
     ],
     "macOS": {
       "signingIdentity": "-",
-      "bundleVersion": "1"
+      "bundleVersion": "1",
+      "minimumSystemVersion": "13.0"
     }
   }
 }

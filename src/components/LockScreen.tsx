@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { HamsterMark } from "./HamsterMark";
 
@@ -7,7 +7,11 @@ type Props = {
   authenticating: boolean;
   /** Why the last attempt failed; null after a cancel. */
   error: string | null;
+  /** The Secure Enclave key cannot be used any more: the old history is unreadable. */
+  keyLost: boolean;
   onUnlock: () => void;
+  /** Deletes the old history and makes a new key. */
+  onReset: () => void;
 };
 
 /**
@@ -15,8 +19,14 @@ type Props = {
  * unlocks and Escape closes the popup: both are handled by the global key
  * handler in App.
  */
-export function LockScreen({ authenticating, error, onUnlock }: Props) {
+export function LockScreen({ authenticating, error, keyLost, onUnlock, onReset }: Props) {
   const buttonRef = useRef<HTMLButtonElement>(null);
+  /** Asking whether to start over, once the key is known to be lost. */
+  const [confirming, setConfirming] = useState(false);
+
+  useEffect(() => {
+    if (!keyLost) setConfirming(false);
+  }, [keyLost]);
 
   // The button keeps the focus, also when the popup gets it back from the
   // system prompt.
@@ -31,7 +41,7 @@ export function LockScreen({ authenticating, error, onUnlock }: Props) {
     <main className="lock" aria-labelledby="lock-title">
       <HamsterMark size={76} className="empty-mark" />
       <h2 id="lock-title">Historique verrouillé</h2>
-      <p>Les copies continuent d'être gardées. Il faut Touch ID pour les revoir.</p>
+      <p>Les copies continuent d'être gardées, chiffrées. Il faut Touch ID pour les revoir.</p>
       <button
         type="button"
         className="btn btn-primary lock-button"
@@ -46,6 +56,34 @@ export function LockScreen({ authenticating, error, onUnlock }: Props) {
         <p className="lock-error" role="alert">
           {error}
         </p>
+      )}
+      {keyLost && (
+        <>
+          <p className="lock-error" role="alert">
+            La clé de l'historique n'est plus utilisable : le Mac a été réinitialisé, ou la clé a disparu.
+            Les copies déjà gardées ne peuvent plus être relues.
+          </p>
+          {confirming ? (
+            <div className="confirm lock-confirm" role="alert">
+              <p>
+                <strong>Tout effacer ?</strong> L'ancien historique est supprimé et une nouvelle clé est
+                créée. Ça ne peut pas se défaire.
+              </p>
+              <div className="confirm-actions">
+                <button type="button" className="btn" onClick={() => setConfirming(false)}>
+                  Annuler
+                </button>
+                <button type="button" className="btn btn-danger" onClick={onReset}>
+                  Repartir de zéro
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button type="button" className="btn btn-quiet-danger lock-reset" onClick={() => setConfirming(true)}>
+              Repartir de zéro…
+            </button>
+          )}
+        </>
       )}
       <p className="lock-hint">
         <span>

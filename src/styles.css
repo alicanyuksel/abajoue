@@ -624,6 +624,22 @@ mark {
   font-size: 12.5px;
 }
 
+.lock-reset {
+  margin-top: 6px;
+}
+
+.lock .lock-confirm {
+  max-width: 300px;
+  margin-top: 6px;
+  text-align: left;
+}
+
+.lock .lock-confirm p {
+  max-width: none;
+  margin: 0 0 12px;
+  color: var(--ink);
+}
+
 .lock p.lock-hint {
   display: flex;
   gap: 14px;
@@ -827,19 +843,9 @@ mark {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.06) inset;
 }
 
-/* Touch ID: five choices do not fit in one line of a 440 px popup. The two
-   modes share the first row, the three delays the second. */
+/* Touch ID: "À chaque ouverture" needs more room than the three delays. */
 .choices-lock {
-  grid-template-columns: repeat(6, 1fr);
-  border-radius: 24px;
-}
-
-.choices-lock .choice:nth-child(-n + 2) {
-  grid-column: span 3;
-}
-
-.choices-lock .choice:nth-child(n + 3) {
-  grid-column: span 2;
+  grid-template-columns: 2fr 1fr 1fr 1fr;
 }
 
 .choice {
