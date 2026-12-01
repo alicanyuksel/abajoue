@@ -150,8 +150,8 @@ pub struct Status {
 /// Outcome of [`Lock::begin_auth`].
 #[derive(Debug, PartialEq, Eq)]
 enum Begin {
-    /// The prompt may go ahead.
-    Started,
+    /// The prompt may go ahead. Carries the lock generation it started in.
+    Started(u64),
     /// Another prompt is already on screen: do not stack a second one.
     Busy,
     /// The history is open already.
@@ -168,6 +168,10 @@ struct Inner {
     authenticating: bool,
     /// When the last prompt closed.
     prompt_closed: Option<Instant>,
+    /// Bumped by every lock. An unlock only counts if no lock happened since
+    /// its prompt went up: a Touch ID answer that arrives after the screen
+    /// locked must not open the history again.
+    generation: u64,
 }
 
 impl Inner {
@@ -179,6 +183,7 @@ impl Inner {
     fn relock(&mut self) {
         self.unlocked_at = None;
         self.keys.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -199,6 +204,7 @@ impl Lock {
                 keys,
                 authenticating: false,
                 prompt_closed: None,
+                generation: 0,
             }),
         }
     }
@@ -259,14 +265,31 @@ impl Lock {
     }
 
     /// A successful authentication: the delay counts from `now`. Only if the
-    /// history key really is in memory: an unlocked state without the key
-    /// would be a lie.
-    pub(crate) fn unlock(&self, now: Stamp) -> Option<bool> {
+    /// history key really is in memory (an unlocked state without the key
+    /// would be a lie), and only if nothing locked the history since the
+    /// prompt of `generation` went up: then the key that just arrived is
+    /// dropped instead.
+    fn unlock_from(&self, now: Stamp, generation: u64) -> Option<bool> {
         self.change(|inner| {
-            if inner.keys.is_open() {
+            if inner.generation != generation {
+                inner.relock();
+            } else if inner.keys.is_open() {
                 inner.unlocked_at = Some(now);
             }
         })
+    }
+
+    /// The current lock generation, for tests (the guard is released before
+    /// the value is used).
+    #[cfg(test)]
+    fn generation(&self) -> u64 {
+        self.inner().generation
+    }
+
+    /// [`Self::unlock_from`] with no lock in between, for tests.
+    #[cfg(test)]
+    pub(crate) fn unlock(&self, now: Stamp) -> Option<bool> {
+        self.unlock_from(now, self.generation())
     }
 
     fn begin_auth(&self) -> Begin {
@@ -277,7 +300,7 @@ impl Lock {
             Begin::Busy
         } else {
             inner.authenticating = true;
-            Begin::Started
+            Begin::Started(inner.generation)
         }
     }
 
@@ -354,9 +377,16 @@ fn failure(err: &HistoryError) -> Failure {
 /// Asks the Secure Enclave for the history (the Touch ID prompt), and marks
 /// the lock open once the history key is in memory. Blocks until the user
 /// answered. Returns the change of state, if there was one.
-fn open_history(lock: &Lock, history: &History, now: Stamp) -> Result<Option<bool>, Failure> {
+/// `generation` is the lock generation the prompt started in (see
+/// [`Lock::begin_auth`]).
+fn open_history(
+    lock: &Lock,
+    history: &History,
+    now: Stamp,
+    generation: u64,
+) -> Result<Option<bool>, Failure> {
     history.unlock(REASON).map_err(|err| failure(&err))?;
-    Ok(lock.unlock(now))
+    Ok(lock.unlock_from(now, generation))
 }
 
 /// Starts the history over with a new key, once the old one is known to be
@@ -495,11 +525,11 @@ impl Drop for Prompt {
 /// [`KEY_LOST_ERROR`].
 pub async fn unlock(app: &AppHandle) -> Result<Status, String> {
     let lock = app.state::<Lock>();
-    match lock.begin_auth() {
+    let generation = match lock.begin_auth() {
         Begin::Unneeded => return Ok(Status { locked: false }),
         Begin::Busy => return Ok(Status { locked: true }),
-        Begin::Started => {}
-    }
+        Begin::Started(generation) => generation,
+    };
     let _prompt = Prompt(app.clone());
 
     // The prompt blocks until the user answers: a thread of its own, never
@@ -510,6 +540,7 @@ pub async fn unlock(app: &AppHandle) -> Result<Status, String> {
             &handle.state::<Lock>(),
             &handle.state::<History>(),
             Stamp::now(),
+            generation,
         )
     })
     .await;
@@ -950,10 +981,10 @@ mod tests {
     #[test]
     fn one_prompt_at_a_time() {
         let (lock, _) = locked(LockAfter::Min10);
-        assert_eq!(lock.begin_auth(), Begin::Started);
+        assert!(matches!(lock.begin_auth(), Begin::Started(_)));
         assert_eq!(lock.begin_auth(), Begin::Busy);
         lock.end_auth(Instant::now());
-        assert_eq!(lock.begin_auth(), Begin::Started);
+        assert!(matches!(lock.begin_auth(), Begin::Started(_)));
     }
 
     #[test]
@@ -968,7 +999,7 @@ mod tests {
         let now = Instant::now();
         assert!(!lock.prompt_is_up(now));
 
-        assert_eq!(lock.begin_auth(), Begin::Started);
+        assert!(matches!(lock.begin_auth(), Begin::Started(_)));
         assert!(lock.prompt_is_up(now + 10 * MINUTE));
 
         lock.end_auth(now);
@@ -1013,7 +1044,7 @@ mod tests {
         assert!(f.lock.is_locked());
         assert!(f.history.list().is_err());
 
-        let change = open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+        let change = open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation()).unwrap();
 
         assert_eq!(change, Some(false));
         assert!(!f.lock.is_locked());
@@ -1025,12 +1056,30 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_during_the_prompt_wins_over_a_late_touch_id() {
+        let f = fixture("lock-during-prompt");
+        f.history.record(text("a")).unwrap();
+        let Begin::Started(generation) = f.lock.begin_auth() else {
+            panic!("the prompt should start");
+        };
+        // The screen locks while the prompt is up; then the finger lands.
+        f.lock.lock_now();
+
+        let change = open_history(&f.lock, &f.history, Stamp::now(), generation).unwrap();
+
+        assert_eq!(change, None);
+        assert!(f.lock.is_locked());
+        assert!(!f.history.keyring().is_open());
+        assert!(f.history.list().is_err());
+    }
+
+    #[test]
     fn a_cancelled_prompt_leaves_everything_locked() {
         let f = fixture("cancel");
         f.history.record(text("a")).unwrap();
         f.soft.answer(Outcome::Cancel);
 
-        let outcome = open_history(&f.lock, &f.history, Stamp::now());
+        let outcome = open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation());
 
         assert_eq!(outcome, Err(Failure::Cancelled));
         assert!(f.lock.is_locked());
@@ -1040,7 +1089,7 @@ mod tests {
         f.history.record(text("b")).unwrap();
         // And the user can try again.
         f.soft.answer(Outcome::Accept);
-        assert!(open_history(&f.lock, &f.history, Stamp::now()).is_ok());
+        assert!(open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation()).is_ok());
         assert_eq!(f.history.list().unwrap().len(), 2);
     }
 
@@ -1049,7 +1098,7 @@ mod tests {
         let f = fixture("refuse");
         f.soft.answer(Outcome::Refuse);
 
-        let outcome = open_history(&f.lock, &f.history, Stamp::now());
+        let outcome = open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation());
 
         assert_eq!(
             outcome,
@@ -1064,7 +1113,7 @@ mod tests {
     #[test]
     fn locking_forgets_the_key_and_the_history_stops_answering() {
         let f = fixture("relock");
-        open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+        open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation()).unwrap();
         f.history.record(text("while open")).unwrap();
         assert!(f.history.list().is_ok());
 
@@ -1074,7 +1123,7 @@ mod tests {
         assert!(matches!(f.history.list(), Err(HistoryError::Locked)));
         // Captured locked, then opened again by the next unlock.
         f.history.record(text("while locked")).unwrap();
-        open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+        open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation()).unwrap();
         assert_eq!(f.history.list().unwrap().len(), 2);
         assert_eq!(f.soft.prompts(), 2);
     }
@@ -1088,7 +1137,7 @@ mod tests {
         assert_eq!(f.history.stats().unwrap().texts, 1);
 
         f.soft.answer(Outcome::KeyLost);
-        let outcome = open_history(&f.lock, &f.history, Stamp::now());
+        let outcome = open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation());
         assert_eq!(outcome, Err(Failure::KeyLost));
         assert!(f.lock.is_locked());
 
@@ -1096,7 +1145,7 @@ mod tests {
         assert_eq!(f.history.stats().unwrap().texts, 0);
         // A new key: unlocking works, and there is nothing to start over from.
         f.soft.answer(Outcome::Accept);
-        assert!(open_history(&f.lock, &f.history, Stamp::now()).is_ok());
+        assert!(open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation()).is_ok());
         assert!(start_over(&f.lock, &f.history).is_err());
     }
 
@@ -1104,12 +1153,12 @@ mod tests {
     fn starting_over_is_refused_while_unlocked() {
         let f = fixture("start-over-unlocked");
         f.soft.answer(Outcome::KeyLost);
-        let _ = open_history(&f.lock, &f.history, Stamp::now());
+        let _ = open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation());
         assert!(f.history.key_lost());
 
         // The history is somehow open (a later unlock worked): no wipe.
         f.soft.answer(Outcome::Accept);
-        open_history(&f.lock, &f.history, Stamp::now()).unwrap();
+        open_history(&f.lock, &f.history, Stamp::now(), f.lock.generation()).unwrap();
         assert!(start_over(&f.lock, &f.history).is_err());
         assert!(!f.history.key_lost());
     }
