@@ -152,10 +152,26 @@ mark {
   font: 11px var(--font-mono);
 }
 
-.mark-cheek {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: cheek-puff 620ms cubic-bezier(0.3, 1.6, 0.5, 1) both;
+.mark {
+  display: block;
+  width: auto;
+}
+
+.mark-puff {
+  animation: mark-puff 620ms cubic-bezier(0.3, 1.6, 0.5, 1) both;
+}
+
+/* The whole head swells, as if it had just stuffed its cheeks. */
+@keyframes mark-puff {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: scale(1);
+  }
 }
 
 @keyframes cheek-puff {

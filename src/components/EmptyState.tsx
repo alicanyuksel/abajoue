@@ -17,7 +17,7 @@ export function EmptyState({ cheek, query }: Props) {
 
   return (
     <div className="empty" id="pouch">
-      <HamsterMark size={56} className="empty-mark" />
+      <HamsterMark size={76} className="empty-mark" />
       <h2>Joue vide.</h2>
       {cheek === "text" ? (
         <p>
