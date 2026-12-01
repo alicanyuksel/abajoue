@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
+use crate::lock;
+
 const MAIN: &str = "main";
 
 /// Sent to the frontend every time the popup opens, so it can reset itself.
@@ -26,6 +28,8 @@ pub enum Panel {
 #[derive(Clone, Serialize)]
 struct Shown {
     panel: Option<Panel>,
+    /// Whether the history is locked, so the UI knows without a round trip.
+    locked: bool,
 }
 
 /// Clicking the menu bar icon while the popup is open first blurs the popup
@@ -114,6 +118,9 @@ fn open(app: &AppHandle, panel: Option<Panel>) {
         let Some(window) = main_window(&handle) else {
             return;
         };
+        // Before the window shows, so no stale entry is on screen for a frame:
+        // the lock may have run out of time since the last opening.
+        let locked = lock::on_open(&handle);
         #[cfg(target_os = "macos")]
         {
             // Before Abajoue takes the focus, so it is still the user's app.
@@ -131,7 +138,7 @@ fn open(app: &AppHandle, panel: Option<Panel>) {
 
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = window.emit(SHOWN_EVENT, Shown { panel });
+        let _ = window.emit(SHOWN_EVENT, Shown { panel, locked });
     });
     if let Err(err) = scheduled {
         log::error!("could not open the popup: {err}");
@@ -140,6 +147,11 @@ fn open(app: &AppHandle, panel: Option<Panel>) {
 
 /// The popup lost the focus: the user went to another app, just hide.
 pub fn hide_on_blur(app: &AppHandle) {
+    // The Touch ID prompt is a system window on top of the popup, which loses
+    // the focus when it appears: it stays, on its lock screen.
+    if lock::prompt_is_up(app) {
+        return;
+    }
     let Some(window) = main_window(app) else {
         return;
     };
@@ -148,6 +160,7 @@ pub fn hide_on_blur(app: &AppHandle) {
             *last = Some(Instant::now());
         }
         let _ = window.hide();
+        lock::on_popup_hidden(app);
     }
 }
 
@@ -159,6 +172,21 @@ pub fn dismiss(app: &AppHandle) {
     }
     #[cfg(target_os = "macos")]
     let _ = app.hide();
+    lock::on_popup_hidden(app);
+}
+
+pub fn is_visible(app: &AppHandle) -> bool {
+    main_window(app).is_some_and(|window| window.is_visible().unwrap_or(false))
+}
+
+/// Gives the keyboard back to the popup if it is on screen, e.g. once a
+/// system prompt that was over it is gone.
+pub fn refocus(app: &AppHandle) {
+    if let Some(window) = main_window(app)
+        && window.is_visible().unwrap_or(false)
+    {
+        let _ = window.set_focus();
+    }
 }
 
 #[cfg(target_os = "macos")]

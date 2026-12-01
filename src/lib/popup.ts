@@ -6,13 +6,18 @@ import type { Panel } from "./types";
 /** Same name as `SHOWN_EVENT` in src-tauri/src/popup.rs. */
 const SHOWN_EVENT = "popup:shown";
 
-/**
- * Called each time ⇧⌘C, the menu bar icon or its menu opens the popup, with
- * the panel to open on (null for the plain history).
- */
-export function onPopupShown(handler: (panel: Panel | null) => void): Promise<() => void> {
+/** Mirrors `Shown` in src-tauri/src/popup.rs. */
+export type Shown = {
+  /** The panel to open on (null for the plain history). */
+  panel: Panel | null;
+  /** Whether the history is locked at this opening. */
+  locked: boolean;
+};
+
+/** Called each time ⇧⌘C, the menu bar icon or its menu opens the popup. */
+export function onPopupShown(handler: (shown: Shown) => void): Promise<() => void> {
   if (!isTauri()) return Promise.resolve(() => {});
-  return listen<{ panel: Panel | null }>(SHOWN_EVENT, (event) => handler(event.payload.panel));
+  return listen<Shown>(SHOWN_EVENT, (event) => handler(event.payload));
 }
 
 /** Closes the popup and gives the focus back to the previous app. */

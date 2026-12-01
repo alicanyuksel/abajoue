@@ -4,21 +4,31 @@ import { CheekTabs } from "./components/CheekTabs";
 import { EmptyState } from "./components/EmptyState";
 import { HamsterMark } from "./components/HamsterMark";
 import { ImageList } from "./components/ImageList";
+import { LockScreen } from "./components/LockScreen";
 import { SearchField } from "./components/SearchField";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { TextList } from "./components/TextList";
 import { Toast, type ToastMessage } from "./components/Toast";
 import { useClipboardHistory } from "./hooks/useClipboardHistory";
+import { useLock } from "./hooks/useLock";
 import { useNow } from "./hooks/useNow";
 import { clipboard } from "./lib/clipboard";
 import { matches, searchPattern } from "./lib/format";
 import { hidePopup, onPopupShown } from "./lib/popup";
-import { type Cheek, type ClipEntry, isImage, isText, type Panel } from "./lib/types";
+import {
+  type Cheek,
+  type ClipEntry,
+  isImage,
+  isLockedError,
+  isText,
+  type Panel,
+} from "./lib/types";
 
 const TOAST_MS = 1600;
 
 export default function App() {
-  const { entries, loaded, error, fresh } = useClipboardHistory();
+  const { locked, setLocked, authenticating, error: lockError, unlock } = useLock();
+  const { entries, loaded, error, fresh } = useClipboardHistory(locked);
   const [cheek, setCheek] = useState<Cheek>("text");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -32,6 +42,8 @@ export default function App() {
   const pouchRef = useRef<HTMLElement>(null);
   const panelOpen = useRef(false);
   panelOpen.current = panel !== null;
+  /** The panel a menu bar item asked for while locked: opened once unlocked. */
+  const wantedPanel = useRef<Panel | null>(null);
 
   const texts = useMemo(() => entries.filter(isText), [entries]);
   const images = useMemo(() => entries.filter(isImage), [entries]);
@@ -81,14 +93,36 @@ export default function App() {
     setPanelKey((key) => key + 1);
   }, []);
 
-  // Back to the history: typing goes to the search again.
+  // Back to the history (or just unlocked): typing goes to the search again.
   useEffect(() => {
-    if (panel === null) searchRef.current?.focus();
-  }, [panel]);
+    if (!locked && panel === null) searchRef.current?.focus();
+  }, [panel, locked]);
+
+  // Locked: nothing of the history stays on screen or in memory (the entries
+  // are dropped by `useClipboardHistory`), not even a search or a toast.
+  useEffect(() => {
+    if (!locked) return;
+    setPanel(null);
+    setQuery("");
+    setSelected(0);
+    setToast(null);
+  }, [locked]);
+
+  /** Unlocks, then opens the panel that was asked for, if any. */
+  const unlockAndOpen = useCallback(async () => {
+    if (!(await unlock())) return;
+    const wanted = wantedPanel.current;
+    wantedPanel.current = null;
+    if (wanted) openPanel(wanted);
+  }, [unlock, openPanel]);
 
   const onSettingsError = useCallback(
-    (message: string) => showToast(`Réglages indisponibles : ${message}`, "error"),
-    [showToast],
+    (message: string) => {
+      // Rust says it is locked (the lock event may be on its way): follow it.
+      if (isLockedError(message)) setLocked(true);
+      else showToast(`Réglages indisponibles : ${message}`, "error");
+    },
+    [showToast, setLocked],
   );
   const onCleared = useCallback(() => {
     setPanel(null);
@@ -103,16 +137,28 @@ export default function App() {
         const what = entry.kind === "text" ? "Texte" : "Capture";
         showToast(paste ? `${what} collé${entry.kind === "text" ? "" : "e"}` : `${what} copié${entry.kind === "text" ? "" : "e"}`);
       } catch (err) {
-        showToast(`Impossible de copier : ${String(err)}`, "error");
+        if (isLockedError(err)) setLocked(true);
+        else showToast(`Impossible de copier : ${String(err)}`, "error");
       }
       searchRef.current?.focus();
     },
-    [showToast],
+    [showToast, setLocked],
   );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing) return;
+      // Locked: only Escape (closes the popup) and Enter (unlocks) do anything.
+      if (locked) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          void hidePopup();
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          void unlockAndOpen();
+        }
+        return;
+      }
       // ⌘, opens the settings, as in any Mac app.
       if (event.metaKey && event.key === ",") {
         event.preventDefault();
@@ -168,9 +214,10 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible, current, cheek, query, pick, panel, openPanel]);
+  }, [visible, current, cheek, query, pick, panel, openPanel, locked, unlockAndOpen]);
 
-  // Typing always goes to the search, even after a click elsewhere.
+  // Typing always goes to the search, even after a click elsewhere. (The lock
+  // screen keeps the focus on its own button.)
   useEffect(() => {
     const refocus = () => {
       if (!panelOpen.current) searchRef.current?.focus();
@@ -183,11 +230,21 @@ export default function App() {
   useEffect(() => {
     let active = true;
     let stop: (() => void) | undefined;
-    onPopupShown((shown) => {
+    onPopupShown(({ panel: asked, locked: isLocked }) => {
       setQuery("");
       setSelected(0);
-      openPanel(shown);
-      if (!shown) searchRef.current?.focus();
+      setLocked(isLocked);
+      if (isLocked) {
+        // The panel waits for the user: the prompt comes first, once per
+        // opening (it can be started again from the lock screen).
+        wantedPanel.current = asked;
+        setPanel(null);
+        void unlockAndOpen();
+      } else {
+        wantedPanel.current = null;
+        openPanel(asked);
+        if (!asked) searchRef.current?.focus();
+      }
     }).then((unlisten) => {
       if (active) stop = unlisten;
       else unlisten();
@@ -196,7 +253,7 @@ export default function App() {
       active = false;
       stop?.();
     };
-  }, [openPanel]);
+  }, [openPanel, setLocked, unlockAndOpen]);
 
   const selectedIndex = current ? visible.indexOf(current) : -1;
 
@@ -208,104 +265,113 @@ export default function App() {
           <h1>abajoue</h1>
         </div>
         <div className="titlebar-end">
-          <span className="stock">{entries.length} en réserve</span>
-          <button
-            type="button"
-            className="tool"
-            title="Réglages (⌘,)"
-            aria-label="Réglages"
-            aria-expanded={panel !== null}
-            onClick={() => openPanel(panel ? null : "settings")}
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M2 4.5h12M2 11.5h12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-              <circle cx="5.5" cy="4.5" r="2.1" fill="currentColor" />
-              <circle cx="10.5" cy="11.5" r="2.1" fill="currentColor" />
-            </svg>
-          </button>
+          {/* No count while locked: it would tell how much is in there. */}
+          <span className="stock">{locked ? "verrouillé" : `${entries.length} en réserve`}</span>
+          {!locked && (
+            <button
+              type="button"
+              className="tool"
+              title="Réglages (⌘,)"
+              aria-label="Réglages"
+              aria-expanded={panel !== null}
+              onClick={() => openPanel(panel ? null : "settings")}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M2 4.5h12M2 11.5h12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                <circle cx="5.5" cy="4.5" r="2.1" fill="currentColor" />
+                <circle cx="10.5" cy="11.5" r="2.1" fill="currentColor" />
+              </svg>
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Out of reach (focus, clicks, screen readers) while the sheet covers it. */}
-      <div className="history" inert={panel !== null}>
-        <CheekTabs
-          value={cheek}
-          counts={{ text: texts.length, image: images.length }}
-          onChange={(next) => {
-            setCheek(next);
-            searchRef.current?.focus();
-          }}
-        />
-
-        <SearchField
-          value={query}
-          cheek={cheek}
-          activeId={current ? `entry-${current.id}` : undefined}
-          inputRef={searchRef}
-          onChange={setQuery}
-        />
-
-        <main className="pouch" ref={pouchRef}>
-          {error ? (
-            <div className="empty" id="pouch">
-              <h2>Oups.</h2>
-              <p>L'historique n'a pas pu être chargé : {error}</p>
-            </div>
-          ) : !loaded ? null : visible.length === 0 ? (
-            <EmptyState cheek={cheek} query={query} />
-          ) : cheek === "text" ? (
-            <TextList
-              entries={visibleTexts}
-              pattern={pattern}
-              selected={selectedIndex}
-              fresh={fresh}
-              now={now}
-              onHover={setSelected}
-              onPick={pick}
+      {locked ? (
+        <LockScreen authenticating={authenticating} error={lockError} onUnlock={() => void unlockAndOpen()} />
+      ) : (
+        <>
+          {/* Out of reach (focus, clicks, screen readers) while the sheet covers it. */}
+          <div className="history" inert={panel !== null}>
+            <CheekTabs
+              value={cheek}
+              counts={{ text: texts.length, image: images.length }}
+              onChange={(next) => {
+                setCheek(next);
+                searchRef.current?.focus();
+              }}
             />
-          ) : (
-            <ImageList
-              entries={visibleImages}
-              selected={selectedIndex}
-              fresh={fresh}
-              now={now}
-              onHover={setSelected}
-              onPick={pick}
+
+            <SearchField
+              value={query}
+              cheek={cheek}
+              activeId={current ? `entry-${current.id}` : undefined}
+              inputRef={searchRef}
+              onChange={setQuery}
+            />
+
+            <main className="pouch" ref={pouchRef}>
+              {error ? (
+                <div className="empty" id="pouch">
+                  <h2>Oups.</h2>
+                  <p>L'historique n'a pas pu être chargé : {error}</p>
+                </div>
+              ) : !loaded ? null : visible.length === 0 ? (
+                <EmptyState cheek={cheek} query={query} />
+              ) : cheek === "text" ? (
+                <TextList
+                  entries={visibleTexts}
+                  pattern={pattern}
+                  selected={selectedIndex}
+                  fresh={fresh}
+                  now={now}
+                  onHover={setSelected}
+                  onPick={pick}
+                />
+              ) : (
+                <ImageList
+                  entries={visibleImages}
+                  selected={selectedIndex}
+                  fresh={fresh}
+                  now={now}
+                  onHover={setSelected}
+                  onPick={pick}
+                />
+              )}
+            </main>
+
+            <footer className="hints">
+              <span>
+                <kbd>↑</kbd>
+                <kbd>↓</kbd> choisir
+              </span>
+              <span>
+                <kbd>↵</kbd> coller
+              </span>
+              <span>
+                <kbd>⌥</kbd>
+                <kbd>↵</kbd> copier
+              </span>
+              <span>
+                <kbd>←</kbd>
+                <kbd>→</kbd> joue
+              </span>
+              <span>
+                <kbd>esc</kbd> fermer
+              </span>
+            </footer>
+          </div>
+
+          {panel && (
+            <SettingsPanel
+              key={panelKey}
+              confirmClear={panel === "confirmClear"}
+              entries={entries}
+              onClose={() => setPanel(null)}
+              onCleared={onCleared}
+              onError={onSettingsError}
             />
           )}
-        </main>
-
-        <footer className="hints">
-          <span>
-            <kbd>↑</kbd>
-            <kbd>↓</kbd> choisir
-          </span>
-          <span>
-            <kbd>↵</kbd> coller
-          </span>
-          <span>
-            <kbd>⌥</kbd>
-            <kbd>↵</kbd> copier
-          </span>
-          <span>
-            <kbd>←</kbd>
-            <kbd>→</kbd> joue
-          </span>
-          <span>
-            <kbd>esc</kbd> fermer
-          </span>
-        </footer>
-      </div>
-
-      {panel && (
-        <SettingsPanel
-          key={panelKey}
-          confirmClear={panel === "confirmClear"}
-          entries={entries}
-          onClose={() => setPanel(null)}
-          onCleared={onCleared}
-          onError={onSettingsError}
-        />
+        </>
       )}
 
       <Toast toast={toast} />

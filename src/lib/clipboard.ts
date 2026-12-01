@@ -2,11 +2,13 @@ import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { mockClipboard } from "./mock";
-import type { ClipboardApi, ClipEntry, Settings } from "./types";
+import type { ClipboardApi, ClipEntry, IgnoredApp, LockStatus, Settings } from "./types";
 
 /** Same names as `CAPTURED_EVENT` and `CHANGED_EVENT` in src-tauri/src/clipboard/mod.rs. */
 const CAPTURED_EVENT = "clipboard:captured";
 const CHANGED_EVENT = "history:changed";
+/** Same name as `CHANGED_EVENT` in src-tauri/src/lock.rs. */
+const LOCK_CHANGED_EVENT = "lock:changed";
 
 const tauriClipboard: ClipboardApi = {
   getHistory: () => invoke<ClipEntry[]>("get_history"),
@@ -17,7 +19,16 @@ const tauriClipboard: ClipboardApi = {
   onChanged: (handler) => listen(CHANGED_EVENT, () => handler()),
   getSettings: () => invoke<Settings>("get_settings"),
   setRetention: (days) => invoke<Settings>("set_retention", { days }),
+  setLockAfter: (after) => invoke<Settings>("set_lock_after", { after }),
   clearHistory: () => invoke<Settings>("clear_history"),
+  ignoreApp: (bundleId, name) => invoke<Settings>("ignore_app", { bundleId, name }),
+  unignoreApp: (bundleId) => invoke<Settings>("unignore_app", { bundleId }),
+  runningApps: () => invoke<IgnoredApp[]>("running_apps"),
+  lockState: () => invoke<LockStatus>("lock_state"),
+  unlock: () => invoke<LockStatus>("unlock"),
+  lockNow: () => invoke<LockStatus>("lock_now"),
+  onLockChanged: (handler) =>
+    listen<LockStatus>(LOCK_CHANGED_EVENT, (event) => handler(event.payload)),
 };
 
 /**

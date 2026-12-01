@@ -1,8 +1,9 @@
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 
 import { clipboard } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
-import type { ClipEntry, Settings } from "../lib/types";
+import type { ClipEntry, IgnoredApp, LockAfter, Settings } from "../lib/types";
+import { ChoiceGroup } from "./ChoiceGroup";
 
 type Props = {
   /** Open straight on "clear the history?" (from the menu bar menu). */
@@ -17,15 +18,42 @@ type Props = {
 const DURATIONS: Record<number, string> = { 1: "1 jour", 3: "3 jours", 7: "1 semaine" };
 const duration = (days: number) => DURATIONS[days] ?? `${days} jours`;
 
+const LOCK_LABELS: Record<LockAfter, string> = {
+  off: "Désactivé",
+  always: "À chaque ouverture",
+  "5min": "5 min",
+  "10min": "10 min",
+  "15min": "15 min",
+};
+
+/** What the choice means, under the choices. */
+function lockNote(after: LockAfter): string {
+  switch (after) {
+    case "off":
+      return "L'historique s'ouvre sans rien demander. Touch ID ne protège plus les copies.";
+    case "always":
+      return "Touch ID est demandé à chaque ouverture de l'historique. Les nouvelles copies sont gardées quand même.";
+    default:
+      // "10min" → 10
+      return `Après Touch ID, l'historique reste ouvert ${parseInt(after, 10)} minutes. Il se reverrouille dès que l'écran se verrouille ou que le Mac se met en veille. Les nouvelles copies sont gardées quand même.`;
+  }
+}
+
 /**
- * Settings, over the history: how long copies are kept, what the history
- * weighs, and a way to empty it (after a confirmation).
+ * Settings, over the history: how long copies are kept, which apps are never
+ * listened to, what the history weighs, and a way to empty it (after a
+ * confirmation).
  */
 export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onError }: Props) {
   const [settings, setSettings] = useState<Settings | null>(null);
+  /** Running apps that could be ignored, for the "Ajouter une app…" list. */
+  const [running, setRunning] = useState<IgnoredApp[]>([]);
   const [confirming, setConfirming] = useState(confirmClear);
   const [busy, setBusy] = useState(false);
   const panelRef = useRef<HTMLElement>(null);
+  const pickerRef = useRef<HTMLSelectElement>(null);
+  /** An add or a remove is under way: a second one waits for it. */
+  const editing = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -40,6 +68,15 @@ export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onErr
     };
   }, [entries, onError]);
 
+  // Apps launched since the sheet opened are not listed: close and open it again.
+  const loadRunning = useCallback(() => {
+    clipboard
+      .runningApps()
+      .then(setRunning)
+      .catch((err: unknown) => onError(String(err)));
+  }, [onError]);
+  useEffect(loadRunning, [loadRunning]);
+
   const total = settings ? settings.stats.texts + settings.stats.images : 0;
   const asking = confirming && total > 0;
 
@@ -53,7 +90,7 @@ export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onErr
 
   if (!settings) return <section className="sheet" aria-busy="true" />;
 
-  const { retentionDays, retentionChoices, stats } = settings;
+  const { retentionDays, retentionChoices, lockAfter, lockChoices, stats, ignoredApps } = settings;
 
   const choose = (days: number) => {
     if (days === retentionDays) return;
@@ -66,6 +103,55 @@ export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onErr
         clipboard.getSettings().then(setSettings, () => {});
       });
   };
+
+  const chooseLock = (after: LockAfter) => {
+    if (after === lockAfter) return;
+    setSettings({ ...settings, lockAfter: after });
+    clipboard
+      .setLockAfter(after)
+      .then(setSettings)
+      .catch((err: unknown) => {
+        onError(String(err));
+        clipboard.getSettings().then(setSettings, () => {});
+      });
+  };
+
+  /** Changes the ignored apps, then updates what depends on them. */
+  const editIgnored = (change: () => Promise<Settings>, afterwards: () => void) => {
+    if (editing.current) return;
+    editing.current = true;
+    change()
+      .then((next) => {
+        setSettings(next);
+        loadRunning();
+        // Once the list is drawn again: the focused chip is gone by now.
+        window.requestAnimationFrame(afterwards);
+      })
+      .catch((err: unknown) => onError(String(err)))
+      .finally(() => {
+        editing.current = false;
+      });
+  };
+
+  const addApp = (bundleId: string) => {
+    const app = running.find((candidate) => candidate.bundleId === bundleId);
+    if (!app) return;
+    editIgnored(
+      () => clipboard.ignoreApp(app.bundleId, app.name),
+      () => pickerRef.current?.focus(),
+    );
+  };
+
+  const removeApp = (app: IgnoredApp, index: number) =>
+    editIgnored(
+      () => clipboard.unignoreApp(app.bundleId),
+      () => {
+        // Focus stays in the list, on the chip that took the place of the removed one.
+        const buttons = panelRef.current?.querySelectorAll<HTMLElement>("[data-unignore]");
+        const next = buttons?.[Math.min(index, buttons.length - 1)];
+        (next ?? pickerRef.current)?.focus();
+      },
+    );
 
   const clear = () => {
     setBusy(true);
@@ -89,19 +175,6 @@ export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onErr
     else onClose();
   };
 
-  // Arrow keys move along the durations, like any radio group.
-  const onChoiceKey = (event: KeyboardEvent) => {
-    const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const index = retentionChoices.indexOf(retentionDays);
-    const next = retentionChoices[Math.max(0, Math.min(retentionChoices.length - 1, index + step))];
-    choose(next);
-    window.requestAnimationFrame(() =>
-      panelRef.current?.querySelector<HTMLElement>(`[data-days="${next}"]`)?.focus(),
-    );
-  };
-
   return (
     <section
       className="sheet"
@@ -120,26 +193,79 @@ export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onErr
 
       <section className="sheet-group" aria-labelledby="keep-title">
         <h3 id="keep-title">Garder les copies</h3>
-        <div className="choices" role="radiogroup" aria-labelledby="keep-title" onKeyDown={onChoiceKey}>
-          {retentionChoices.map((days) => (
-            <button
-              key={days}
-              type="button"
-              role="radio"
-              aria-checked={days === retentionDays}
-              tabIndex={days === retentionDays ? 0 : -1}
-              data-days={days}
-              className="choice"
-              onClick={() => choose(days)}
-            >
-              {duration(days)}
-            </button>
-          ))}
-        </div>
+        <ChoiceGroup
+          labelledBy="keep-title"
+          choices={retentionChoices}
+          value={retentionDays}
+          label={duration}
+          onChoose={choose}
+        />
         <p className="sheet-note">
           Une copie inutilisée pendant {duration(retentionDays)} s'efface toute seule, même si Abajoue
           ne quitte jamais la barre des menus. Au plus 200 copies en réserve.
         </p>
+      </section>
+
+      <section className="sheet-group" aria-labelledby="lock-title">
+        <h3 id="lock-title">Touch ID</h3>
+        <ChoiceGroup
+          labelledBy="lock-title"
+          className="choices-lock"
+          choices={lockChoices}
+          value={lockAfter}
+          label={(after) => LOCK_LABELS[after]}
+          onChoose={chooseLock}
+        />
+        <p className="sheet-note">{lockNote(lockAfter)}</p>
+      </section>
+
+      <section className="sheet-group" aria-labelledby="ignored-title">
+        <h3 id="ignored-title">Apps ignorées</h3>
+        <p className="sheet-note sheet-note-lead">
+          Rien de ce qui est copié depuis ces apps n'est gardé. Les clés d'API, jetons et clés privées
+          reconnus ne le sont jamais non plus.
+        </p>
+
+        {ignoredApps.length > 0 ? (
+          <ul className="chips" aria-labelledby="ignored-title">
+            {ignoredApps.map((app, index) => (
+              <li key={app.bundleId} className="chip" title={app.bundleId}>
+                <span>{app.name}</span>
+                <button
+                  type="button"
+                  className="chip-remove"
+                  data-unignore
+                  aria-label={`Ne plus ignorer ${app.name}`}
+                  onClick={() => removeApp(app, index)}
+                >
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                    <path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="sheet-note sheet-note-lead">Aucune app ignorée pour l'instant.</p>
+        )}
+
+        <div className="picker">
+          <select
+            ref={pickerRef}
+            aria-label="Ajouter une app à ignorer"
+            value=""
+            disabled={running.length === 0}
+            onChange={(event) => addApp(event.target.value)}
+          >
+            <option value="">{running.length > 0 ? "Ajouter une app…" : "Aucune autre app ouverte"}</option>
+            {running.map((app) => (
+              <option key={app.bundleId} value={app.bundleId}>
+                {app.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <p className="sheet-note">Ajouter une app efface aussi ce qu'elle a déjà copié.</p>
       </section>
 
       <section className="sheet-group" aria-labelledby="larder-title">
