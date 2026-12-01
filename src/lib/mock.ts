@@ -1,10 +1,12 @@
-import type { ClipboardApi, ClipEntry, ImageEntry, TextEntry } from "./types";
+import type { ClipboardApi, ClipEntry, ImageEntry, Settings, TextEntry } from "./types";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
 let lastId = 0;
 const listeners = new Set<(entry: ClipEntry) => void>();
+const changeListeners = new Set<() => void>();
+let retentionDays = 7;
 
 function text(value: string, sourceApp: string, sourceBundleId: string, ago: number): TextEntry {
   lastId += 1;
@@ -134,6 +136,22 @@ function emit(entry: ClipEntry) {
   listeners.forEach((listener) => listener(entry));
 }
 
+function settings(): Settings {
+  const images = entries.filter((e): e is ImageEntry => e.kind === "image");
+  const textBytes = entries.reduce((sum, e) => sum + (e.kind === "text" ? e.text.length * 2 : 0), 0);
+  return {
+    retentionDays,
+    retentionChoices: [1, 3, 7],
+    stats: {
+      texts: entries.length - images.length,
+      images: images.length,
+      diskBytes: 64 * 1024 + textBytes + images.reduce((sum, e) => sum + e.bytes, 0),
+    },
+    version: "démo",
+    build: null,
+  };
+}
+
 export const mockClipboard: ClipboardApi = {
   async getHistory() {
     return entries.map((entry) => ({ ...entry }));
@@ -153,6 +171,28 @@ export const mockClipboard: ClipboardApi = {
     emit(touched);
   },
   imageSrc: (entry) => entry.path,
+  async onChanged(handler) {
+    changeListeners.add(handler);
+    return () => {
+      changeListeners.delete(handler);
+    };
+  },
+  async getSettings() {
+    return settings();
+  },
+  async setRetention(days) {
+    retentionDays = days;
+    const cutoff = Date.now() - days * 24 * HOUR;
+    const before = entries.length;
+    entries = entries.filter((e) => e.capturedAt >= cutoff);
+    if (entries.length !== before) changeListeners.forEach((listener) => listener());
+    return settings();
+  },
+  async clearHistory() {
+    entries = [];
+    changeListeners.forEach((listener) => listener());
+    return settings();
+  },
 };
 
 declare global {

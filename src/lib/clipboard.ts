@@ -2,10 +2,11 @@ import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { mockClipboard } from "./mock";
-import type { ClipboardApi, ClipEntry } from "./types";
+import type { ClipboardApi, ClipEntry, Settings } from "./types";
 
-/** Same name as `CAPTURED_EVENT` in src-tauri/src/clipboard/mod.rs. */
+/** Same names as `CAPTURED_EVENT` and `CHANGED_EVENT` in src-tauri/src/clipboard/mod.rs. */
 const CAPTURED_EVENT = "clipboard:captured";
+const CHANGED_EVENT = "history:changed";
 
 const tauriClipboard: ClipboardApi = {
   getHistory: () => invoke<ClipEntry[]>("get_history"),
@@ -13,6 +14,10 @@ const tauriClipboard: ClipboardApi = {
     listen<ClipEntry>(CAPTURED_EVENT, (event) => handler(event.payload)),
   copyEntry: (id, paste) => invoke<void>("copy_entry", { id, paste }),
   imageSrc: (entry) => convertFileSrc(entry.path),
+  onChanged: (handler) => listen(CHANGED_EVENT, () => handler()),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setRetention: (days) => invoke<Settings>("set_retention", { days }),
+  clearHistory: () => invoke<Settings>("clear_history"),
 };
 
 /**

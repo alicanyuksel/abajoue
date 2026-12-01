@@ -5,21 +5,77 @@ mod popup;
 #[cfg(desktop)]
 mod tray;
 
-use tauri::{Manager, RunEvent, WindowEvent};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 
-use clipboard::{ClipEntry, History};
+use clipboard::{ClipEntry, History, RETENTION_CHOICES, Stats};
 
 /// Clipboard history, newest first.
 #[tauri::command]
-fn get_history(history: tauri::State<'_, History>) -> Vec<ClipEntry> {
-    history.list()
+fn get_history(history: State<'_, History>) -> Result<Vec<ClipEntry>, String> {
+    history.list().map_err(|err| err.to_string())
+}
+
+/// What the settings panel shows.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    retention_days: u32,
+    retention_choices: [u32; 3],
+    stats: Stats,
+    /// `CFBundleShortVersionString`, set from the git tag by the release workflow.
+    version: String,
+    /// `CFBundleVersion`.
+    build: Option<String>,
+}
+
+fn settings(app: &AppHandle, history: &History) -> Result<Settings, String> {
+    Ok(Settings {
+        retention_days: history.retention_days().map_err(|err| err.to_string())?,
+        retention_choices: RETENTION_CHOICES,
+        stats: history.stats().map_err(|err| err.to_string())?,
+        version: app.package_info().version.to_string(),
+        build: app.config().bundle.macos.bundle_version.clone(),
+    })
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle, history: State<'_, History>) -> Result<Settings, String> {
+    settings(&app, &history)
+}
+
+/// Keeps entries for `days` (one of `RETENTION_CHOICES`), and drops right
+/// away what is already older.
+#[tauri::command]
+fn set_retention(
+    app: AppHandle,
+    history: State<'_, History>,
+    days: u32,
+) -> Result<Settings, String> {
+    let removed = history
+        .set_retention_days(days)
+        .map_err(|err| err.to_string())?;
+    log::info!("retention set to {days} days, {removed} entries removed");
+    if removed > 0 {
+        clipboard::notify_changed(&app);
+    }
+    settings(&app, &history)
+}
+
+/// Empties the history, image files included. The clipboard itself is left alone.
+#[tauri::command]
+fn clear_history(app: AppHandle, history: State<'_, History>) -> Result<Settings, String> {
+    let removed = history.clear().map_err(|err| err.to_string())?;
+    log::info!("history cleared, {removed} entries removed");
+    clipboard::notify_changed(&app);
+    settings(&app, &history)
 }
 
 /// Puts an entry back on the clipboard and closes the popup. With `paste`,
 /// also pastes it into the app the user came from (needs Accessibility;
 /// without it, the entry is only copied and macOS asks for the permission).
 #[tauri::command]
-fn copy_entry(app: tauri::AppHandle, id: u64, paste: bool) -> Result<(), String> {
+fn copy_entry(app: AppHandle, id: i64, paste: bool) -> Result<(), String> {
     clipboard::copy_entry(&app, id)?;
     #[cfg(target_os = "macos")]
     let paste = paste && paste::is_allowed();
@@ -36,7 +92,7 @@ fn copy_entry(app: tauri::AppHandle, id: u64, paste: bool) -> Result<(), String>
 
 /// Closes the popup (Escape with an empty search).
 #[tauri::command]
-fn hide_popup(app: tauri::AppHandle) {
+fn hide_popup(app: AppHandle) {
     popup::dismiss(&app);
 }
 
@@ -55,9 +111,22 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let images_dir = app.path().app_cache_dir()?.join("images");
-            app.manage(History::new(images_dir)?);
+            // Version 0.1 kept captures in the cache folder, for one launch only.
+            if let Ok(cache) = app.path().app_cache_dir() {
+                let _ = std::fs::remove_dir_all(cache.join("images"));
+            }
+            let history = History::open(&app.path().app_data_dir()?)?;
+            if let Ok(stats) = history.stats() {
+                log::info!(
+                    "history loaded: {} texts, {} images, {} KB on disk",
+                    stats.texts,
+                    stats.images,
+                    stats.disk_bytes / 1024
+                );
+            }
+            app.manage(history);
             clipboard::spawn_watcher(app.handle().clone())?;
+            clipboard::spawn_janitor(app.handle().clone())?;
             popup::setup(app.handle())?;
             #[cfg(desktop)]
             tray::create(app.handle())?;
@@ -76,7 +145,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_history,
             copy_entry,
-            hide_popup
+            hide_popup,
+            get_settings,
+            set_retention,
+            clear_history
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

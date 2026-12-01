@@ -22,7 +22,11 @@ export function useClipboardHistory() {
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
+    const stops: (() => void)[] = [];
+    const keep = (stop: () => void) => {
+      if (active) stops.push(stop);
+      else stop();
+    };
 
     // Listen before loading, so a copy made in between is not lost.
     clipboard
@@ -31,10 +35,21 @@ export function useClipboardHistory() {
         setEntries((current) => upsert(current, entry));
         setFresh({ id: entry.id, capturedAt: entry.capturedAt });
       })
-      .then((stop) => {
-        if (active) unlisten = stop;
-        else stop();
-      });
+      .then(keep);
+
+    // Expired or cleared entries: the store is the reference, take it whole.
+    clipboard
+      .onChanged(() => {
+        clipboard
+          .getHistory()
+          .then((history) => {
+            if (active) setEntries(history);
+          })
+          .catch((err: unknown) => {
+            if (active) setError(String(err));
+          });
+      })
+      .then(keep);
 
     clipboard
       .getHistory()
@@ -53,7 +68,7 @@ export function useClipboardHistory() {
 
     return () => {
       active = false;
-      unlisten?.();
+      stops.forEach((stop) => stop());
     };
   }, []);
 
