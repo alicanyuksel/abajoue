@@ -23,7 +23,7 @@ Abajoue remembers everything you copy. Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>C<
 
 ## Features
 
-- **Lives in the menu bar.** No Dock icon, no window in your way. Click the hamster icon to open the popup, right-click it for a small menu: open Abajoue, settings, clear the history, quit (the labels are in French).
+- **Lives in the menu bar.** No Dock icon, no window in your way. Click the hamster icon to open the popup, right-click it for a small menu: open Abajoue, settings, clear the history, lock the history, quit (the labels are in French).
 - **Catches every copy.** It polls the pasteboard's `changeCount` every 500 ms, like Maccy, and reads the content only when the counter moves.
 - **Two cheeks.** *Texts* on one side, *Captures* (screenshots and copied images) on the other. Images are stored as PNG; TIFF is converted.
 - **Opens where you are.** `⇧⌘C` opens the popup at the mouse cursor, on the screen the cursor is on, even over full-screen apps. Click anywhere else and it closes.
@@ -32,7 +32,11 @@ Abajoue remembers everything you copy. Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>C<
 - **No duplicates.** Copy the same thing again and it moves back on top instead of piling up. The history keeps the latest 200 entries (texts and captures together).
 - **Survives restarts.** The history is saved on your Mac (SQLite), so quitting Abajoue or restarting the Mac loses nothing.
 - **Cleans up after itself.** A copy you have not used for a week disappears on its own, even if Abajoue never quits. In the settings (<kbd>⌘</kbd><kbd>,</kbd> or the sliders icon), choose 1 day, 3 days or 1 week, see how much space the history takes, and clear it in one go (after a confirmation).
-- **Discreet with secrets.** Copies marked concealed, transient or auto-generated (the [nspasteboard.org](http://nspasteboard.org) convention used by password managers) are never stored.
+- **Keeps secrets out.** Nothing is stored from a copy that:
+  - is marked concealed, transient or auto-generated (the [nspasteboard.org](http://nspasteboard.org) convention, plus the older markers Maccy also honors);
+  - comes from an ignored app: NordPass, Passwords, Keychain Access, 1Password, Bitwarden, KeePassXC, Proton Pass and Enpass out of the box, and you can add or remove apps in the settings;
+  - holds an API key, a token or a private key anywhere in its text: Anthropic, OpenAI, Google/Gemini, GitHub, GitLab, AWS, Stripe, Slack, Hugging Face, Groq, xAI, npm, SendGrid, PEM and OpenSSH private keys, JWTs, and URLs with a password in them.
+- **Locked behind Touch ID.** The history only shows after Touch ID (or your Mac password). It stays open for 10 minutes by default, then asks again. It locks at once when the screen locks or the Mac goes to sleep. In the settings, choose every opening, 5, 10 or 15 minutes, or turn it off. Copies are still saved while it is locked.
 - **Sensible about mixed copies.** When a copy holds both text and an image (Excel, for example), the text wins. Files copied in Finder are ignored for now.
 - **Light and dark.** Follows macOS.
 
@@ -58,6 +62,8 @@ Abajoue remembers everything you copy. Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>C<
 
 With the mouse, a click pastes and `⌥`-click copies only. Picking an entry also moves it back on top of the history.
 
+When the history is locked, the popup asks for Touch ID as soon as it opens; `↵` asks again and `esc` closes it.
+
 ## Install
 
 Releases live on the (private) GitHub repo: [github.com/alicanyuksel/abajoue/releases](https://github.com/alicanyuksel/abajoue/releases), for Apple Silicon.
@@ -80,10 +86,15 @@ Everything stays on your Mac. Abajoue has no networking code, no analytics and n
 - **Where the history lives.** In `~/Library/Application Support/com.alicanyuksel.abajoue/`: a SQLite database (`history.sqlite3`) for the texts, and an `images/` folder for the captures, as PNG files. Only your user account can open that folder.
 - **How long.** Each copy is deleted once you have not used it for the chosen period (1 week by default, at most), and there are never more than 200. Deleted entries are overwritten in the database, not just unlinked, and the file shrinks back.
 - **Clearing it.** **Vider l'historique…** in the settings or in the menu bar menu deletes every entry and every capture file. What is on the clipboard right now stays there.
-- **What is never stored.** Copies that password managers mark as concealed or transient.
-- **Logs.** They only mention the kind of content, its size and the source app, never the content itself.
+- **What is never stored.**
+  - Copies that password managers mark as concealed or transient.
+  - Anything copied while an ignored app is in front: its content is not even read.
+  - Any text that holds a recognized API key, token or private key: the whole copy is dropped. Each time Abajoue starts, it also removes such entries left by earlier versions.
+- **Who can look.** With the Touch ID lock on, which is the default, the history and the settings stay closed until you authenticate. The lock is enforced by the Rust side, not only by the window: while locked, nothing from the history is sent to the interface.
+- **Backups.** The history folder is excluded from Time Machine, so a copy does not outlive its deletion in an old backup.
+- **Logs.** They only mention the kind of content, its size and the source app, never the content itself. For an ignored copy, they give the reason (such as `Secret(Anthropic API key)`) and the app, never the content.
 
-The database is not encrypted by Abajoue: like the rest of your files, it is protected by your macOS account and by FileVault if it is on.
+The database is not encrypted by Abajoue: like the rest of your files, it is protected by your macOS account and by FileVault if it is on. Touch ID guards the window, not the files on disk.
 
 ## Known limitations
 
@@ -94,7 +105,8 @@ Abajoue is young. Here is what it does not do yet.
 - **Auto-paste relies on the physical position of the V key.** It works on QWERTY, AZERTY, QWERTZ and Turkish Q layouts, not on Dvorak or Colemak. There, use `⌥↵` and paste yourself.
 - **Accessibility must be granted again after each rebuild** of an unsigned app. If `↵` stops pasting, remove Abajoue from the Accessibility list and add it again.
 - **Text and images only.** No files and no rich text: texts come back as plain text.
-- **No settings yet.** The shortcut is fixed to `⇧⌘C`, and the interface is in French.
+- **Secret detection knows formats, not passwords.** API keys and tokens are recognized by their shape. A plain password copied from a website is not, unless its app is ignored or marks the copy. A copy from a password manager's browser extension comes from the browser, so it relies on the extension's marker. Example URLs such as `postgres://user:pass@host` count as secrets.
+- **Few settings.** The shortcut is fixed to `⇧⌘C`, and the interface is in French.
 
 ## Development
 
@@ -140,6 +152,8 @@ pnpm tauri icon assets/brand/app-icon-1024.png
 ```text
 src-tauri/src/
   lib.rs                app setup, Tauri commands, window events
+  lock.rs               Touch ID lock: delay, LocalAuthentication prompt, relock on screen lock and sleep
+  backup.rs             keeps the history folder out of Time Machine
   popup.rs              ⇧⌘C shortcut, popup placement at the cursor, floating-window behavior
   paste.rs              Accessibility check, refocus the previous app, simulated ⌘V
   tray.rs               menu bar icon and its menu
@@ -147,11 +161,12 @@ src-tauri/src/
     mod.rs              watcher thread (500 ms polling), events to the UI, copy back
     macos.rs            NSPasteboard reading and writing (text, PNG, TIFF to PNG)
     classify.rs         what to keep or ignore, from the pasteboard types alone
-    history.rs          SQLite history: dedupe, expiry, 200-entry limit, PNG files on disk
+    secrets.rs          API keys, tokens and private keys to drop
+    history.rs          SQLite history: dedupe, expiry, 200-entry limit, ignored apps, PNG files on disk
 src/
   App.tsx               tabs, search and keyboard handling
-  components/           CheekTabs, SearchField, TextList, ImageList, SettingsPanel, Toast, ...
-  hooks/                useClipboardHistory (loads the history, follows capture events)
+  components/           CheekTabs, SearchField, TextList, ImageList, SettingsPanel, LockScreen, Toast, ...
+  hooks/                useClipboardHistory (loads the history, follows capture events), useLock
   lib/                  search and formatting helpers, Tauri bridge, demo data, types
 scripts/brand-assets.swift   builds the icons from assets/brand/
 scripts/release.mjs          next version, build number and release notes, from git
