@@ -5,11 +5,22 @@ mod history;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub use history::{ClipEntry, History};
+use std::time::Duration;
+
+use tauri::{AppHandle, Emitter, Manager};
+
+pub use history::{ClipEntry, History, RETENTION_CHOICES, Stats};
 
 /// Event sent to the frontend with the `ClipEntry` that was just captured.
 /// An entry copied again comes back with the same `id`.
 pub const CAPTURED_EVENT: &str = "clipboard:captured";
+
+/// Event sent when entries went away (expired, or the history was cleared):
+/// the frontend reloads the whole list.
+pub const CHANGED_EVENT: &str = "history:changed";
+
+/// How often expired entries are dropped while the app runs.
+const PURGE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Platform-neutral result of reading the pasteboard.
 pub struct Capture {
@@ -27,12 +38,36 @@ pub enum Captured {
     },
 }
 
-#[cfg(target_os = "macos")]
-pub fn spawn_watcher(app: tauri::AppHandle) -> std::io::Result<()> {
-    use std::thread;
-    use std::time::Duration;
+pub fn notify_changed(app: &AppHandle) {
+    if let Err(err) = app.emit(CHANGED_EVENT, ()) {
+        log::error!("could not send {CHANGED_EVENT}: {err}");
+    }
+}
 
-    use tauri::{Emitter, Manager};
+/// The app may never be quit: expired entries are dropped every few minutes,
+/// not only at launch.
+pub fn spawn_janitor(app: AppHandle) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("history-janitor".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(PURGE_INTERVAL);
+                match app.state::<History>().purge_expired() {
+                    Ok(0) => {}
+                    Ok(removed) => {
+                        log::info!("{removed} expired entries removed");
+                        notify_changed(&app);
+                    }
+                    Err(err) => log::error!("could not purge the history: {err}"),
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn_watcher(app: AppHandle) -> std::io::Result<()> {
+    use std::thread;
 
     use macos::{PasteboardReader, Poll};
 
@@ -75,7 +110,7 @@ pub fn spawn_watcher(app: tauri::AppHandle) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn spawn_watcher(_app: tauri::AppHandle) -> std::io::Result<()> {
+pub fn spawn_watcher(_app: AppHandle) -> std::io::Result<()> {
     log::warn!("clipboard capture is only implemented on macOS");
     Ok(())
 }
@@ -83,16 +118,15 @@ pub fn spawn_watcher(_app: tauri::AppHandle) -> std::io::Result<()> {
 /// Puts a history entry back on the clipboard and moves it on top. The UI is
 /// told through [`CAPTURED_EVENT`], like for a new copy.
 #[cfg(target_os = "macos")]
-pub fn copy_entry(app: &tauri::AppHandle, id: u64) -> Result<(), String> {
-    use tauri::{Emitter, Manager};
-
+pub fn copy_entry(app: &AppHandle, id: i64) -> Result<(), String> {
     let history = app.state::<History>();
     let entry = history
         .get(id)
+        .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("no clipboard entry #{id}"))?;
     macos::write(&entry.content)?;
 
-    if let Some(entry) = history.touch(id) {
+    if let Some(entry) = history.touch(id).map_err(|err| err.to_string())? {
         log::info!("copied back {} #{id}", describe(&entry));
         app.emit(CAPTURED_EVENT, &entry)
             .map_err(|err| format!("could not send {CAPTURED_EVENT}: {err}"))?;
@@ -101,7 +135,7 @@ pub fn copy_entry(app: &tauri::AppHandle, id: u64) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn copy_entry(_app: &tauri::AppHandle, _id: u64) -> Result<(), String> {
+pub fn copy_entry(_app: &AppHandle, _id: i64) -> Result<(), String> {
     Err("copying back is only implemented on macOS".to_owned())
 }
 

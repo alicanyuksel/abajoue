@@ -27,7 +27,7 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPCACHE/images/**"
+          "$APPDATA/images/**"
         ]
       }
     }

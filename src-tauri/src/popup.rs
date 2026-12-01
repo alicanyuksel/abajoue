@@ -5,12 +5,28 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 const MAIN: &str = "main";
 
 /// Sent to the frontend every time the popup opens, so it can reset itself.
+/// The payload is a [`Shown`].
 pub const SHOWN_EVENT: &str = "popup:shown";
+
+/// A panel the popup opens on, over the history (from the menu bar menu).
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Panel {
+    Settings,
+    /// The settings, asking right away whether to clear the history.
+    ConfirmClear,
+}
+
+#[derive(Clone, Serialize)]
+struct Shown {
+    panel: Option<Panel>,
+}
 
 /// Clicking the menu bar icon while the popup is open first blurs the popup
 /// (which hides it), then delivers the click: without this grace period the
@@ -84,6 +100,14 @@ pub fn toggle(app: &AppHandle) {
 }
 
 pub fn show(app: &AppHandle) {
+    open(app, None);
+}
+
+pub fn show_panel(app: &AppHandle, panel: Panel) {
+    open(app, Some(panel));
+}
+
+fn open(app: &AppHandle, panel: Option<Panel>) {
     let handle = app.clone();
     // Window placement goes through AppKit, which only works on the main thread.
     let scheduled = app.run_on_main_thread(move || {
@@ -107,7 +131,7 @@ pub fn show(app: &AppHandle) {
 
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = window.emit(SHOWN_EVENT, ());
+        let _ = window.emit(SHOWN_EVENT, Shown { panel });
     });
     if let Err(err) = scheduled {
         log::error!("could not open the popup: {err}");

@@ -18,7 +18,8 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} o`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
   const mb = bytes / 1024 / 1024;
-  return `${mb.toLocaleString("fr", { maximumFractionDigits: 1 })} Mo`;
+  if (mb < 1024) return `${mb.toLocaleString("fr", { maximumFractionDigits: 1 })} Mo`;
+  return `${(mb / 1024).toLocaleString("fr", { maximumFractionDigits: 1 })} Go`;
 }
 
 export function lineCount(text: string): number {

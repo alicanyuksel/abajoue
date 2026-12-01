@@ -1,17 +1,19 @@
-//! In-memory clipboard history. Images are written as PNG files next to it.
+//! Clipboard history, kept in SQLite so it survives restarts. Images are PNG
+//! files in a folder next to the database; their rows only hold the file name.
 //!
-//! Nothing is persisted across launches yet, so the images folder is wiped
-//! when the history is created.
+//! The store stays small even if the app is never quit: an entry expires once
+//! it has not been copied for the retention period (a week at most), and the
+//! history never holds more than [`MAX_ENTRIES`].
 
-use std::collections::VecDeque;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
+use std::fmt;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io;
-use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
 use super::{Capture, Captured};
@@ -19,18 +21,57 @@ use super::{Capture, Captured};
 /// Oldest entries (and their image files) are dropped past this count.
 pub const MAX_ENTRIES: usize = 200;
 
+/// Retention periods offered in the settings, in days. A week is the most.
+pub const RETENTION_CHOICES: [u32; 3] = [1, 3, 7];
+pub const DEFAULT_RETENTION_DAYS: u32 = 7;
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const DB_FILE: &str = "history.sqlite3";
+const WAL_FILE: &str = "history.sqlite3-wal";
+const IMAGES_DIR: &str = "images";
+const RETENTION_KEY: &str = "retention_days";
+
+const SCHEMA: &str = "
+    CREATE TABLE entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        -- FNV-1a of the kind and the content: copying the same thing again
+        -- moves its entry back on top instead of adding a duplicate.
+        hash INTEGER NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('text', 'image')),
+        text TEXT,
+        image_file TEXT,
+        width INTEGER,
+        height INTEGER,
+        bytes INTEGER,
+        source_app TEXT,
+        source_bundle_id TEXT,
+        -- Last time it was copied, in ms since the Unix epoch.
+        captured_at INTEGER NOT NULL,
+        CHECK ((kind = 'text') = (text IS NOT NULL)),
+        CHECK ((kind = 'image') = (image_file IS NOT NULL))
+    ) STRICT;
+    CREATE INDEX entries_by_time ON entries (captured_at);
+    CREATE TABLE settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) STRICT;
+";
+const SCHEMA_VERSION: i32 = 1;
+
+const COLUMNS: &str =
+    "id, kind, text, image_file, width, height, bytes, source_app, source_bundle_id, captured_at";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipEntry {
-    pub id: u64,
+    pub id: i64,
     #[serde(flatten)]
     pub content: EntryContent,
     pub source_app: Option<String>,
     pub source_bundle_id: Option<String>,
-    /// Milliseconds since the Unix epoch, updated when the same content is copied again.
-    pub captured_at: u64,
-    #[serde(skip)]
-    hash: u64,
+    /// Milliseconds since the Unix epoch, updated when the same content is
+    /// copied again.
+    pub captured_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,127 +89,420 @@ pub enum EntryContent {
         width: u32,
         height: u32,
         /// Size of the PNG file.
-        bytes: usize,
+        bytes: u64,
     },
 }
 
-pub struct History {
-    images_dir: PathBuf,
-    inner: Mutex<Inner>,
+/// What the history holds, for the settings panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    pub texts: u64,
+    pub images: u64,
+    /// Database and image files together.
+    pub disk_bytes: u64,
 }
 
-#[derive(Default)]
-struct Inner {
-    /// Newest first.
-    entries: VecDeque<ClipEntry>,
-    last_id: u64,
+#[derive(Debug)]
+pub enum Error {
+    Db(rusqlite::Error),
+    Io(io::Error),
+    InvalidRetention(u32),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Db(err) => write!(f, "history database: {err}"),
+            Self::Io(err) => write!(f, "history files: {err}"),
+            Self::InvalidRetention(days) => {
+                write!(
+                    f,
+                    "{days} days is not a retention choice ({RETENTION_CHOICES:?})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub struct History {
+    dir: PathBuf,
+    images_dir: PathBuf,
+    conn: Mutex<Connection>,
 }
 
 impl History {
-    pub fn new(images_dir: PathBuf) -> io::Result<Self> {
-        if images_dir.exists() {
-            fs::remove_dir_all(&images_dir)?;
-        }
-        fs::create_dir_all(&images_dir)?;
-        Ok(Self {
+    /// Opens (or creates) the history in `dir`, then drops what expired
+    /// while the app was not running.
+    pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_at(dir, now_ms())
+    }
+
+    fn open_at(dir: &Path, now: i64) -> Result<Self> {
+        let images_dir = dir.join(IMAGES_DIR);
+        create_private_dir(dir)?;
+        create_private_dir(&images_dir)?;
+
+        let conn = Connection::open(dir.join(DB_FILE))?;
+        // Clipboard content can be sensitive: deleted rows are zeroed and the
+        // file shrinks, so what is purged really leaves the disk.
+        // `auto_vacuum` only takes effect before the first table exists.
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = FULL;
+             PRAGMA secure_delete = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+        migrate(&conn)?;
+
+        let history = Self {
+            dir: dir.to_owned(),
             images_dir,
-            inner: Mutex::default(),
+            conn: Mutex::new(conn),
+        };
+        history.sweep()?;
+        history.purge_expired_at(now)?;
+        Ok(history)
+    }
+
+    /// Adds a capture on top of the history. Content already in the history
+    /// is moved back on top instead of being duplicated.
+    pub fn record(&self, capture: Capture) -> Result<ClipEntry> {
+        self.record_at(capture, now_ms())
+    }
+
+    fn record_at(&self, capture: Capture, now: i64) -> Result<ClipEntry> {
+        let hash = content_hash(&capture.content);
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+
+        let existing: Option<i64> = tx
+            .query_row("SELECT id FROM entries WHERE hash = ?1", [hash], |row| {
+                row.get(0)
+            })
+            .optional()?;
+
+        let id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE entries SET captured_at = ?2, source_app = ?3, source_bundle_id = ?4
+                 WHERE id = ?1",
+                params![id, now, capture.source_app, capture.source_bundle_id],
+            )?;
+            id
+        } else {
+            match &capture.content {
+                Captured::Text(text) => tx.execute(
+                    "INSERT INTO entries (hash, kind, text, source_app, source_bundle_id, captured_at)
+                     VALUES (?1, 'text', ?2, ?3, ?4, ?5)",
+                    params![hash, text, capture.source_app, capture.source_bundle_id, now],
+                )?,
+                Captured::Image { png, width, height } => {
+                    let file = format!("{:016x}.png", hash.cast_unsigned());
+                    fs::write(self.images_dir.join(&file), png)?;
+                    tx.execute(
+                        "INSERT INTO entries
+                         (hash, kind, image_file, width, height, bytes, source_app, source_bundle_id, captured_at)
+                         VALUES (?1, 'image', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            hash,
+                            file,
+                            width,
+                            height,
+                            i64::try_from(png.len()).unwrap_or(i64::MAX),
+                            capture.source_app,
+                            capture.source_bundle_id,
+                            now
+                        ],
+                    )?
+                }
+            };
+            tx.last_insert_rowid()
+        };
+
+        let evicted = delete_returning_files(
+            &tx,
+            "DELETE FROM entries WHERE id IN (
+                 SELECT id FROM entries ORDER BY captured_at DESC, id DESC LIMIT -1 OFFSET ?1
+             ) RETURNING image_file",
+            [MAX_ENTRIES as i64],
+        )?;
+        let entry = self
+            .select_one(&tx, id)?
+            .ok_or(Error::Db(rusqlite::Error::QueryReturnedNoRows))?;
+        tx.commit()?;
+        drop(conn);
+
+        self.remove_files(evicted.into_iter().flatten());
+        Ok(entry)
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<ClipEntry>> {
+        self.select_one(&self.lock(), id)
+    }
+
+    /// Moves an entry back on top, as when it is copied again.
+    pub fn touch(&self, id: i64) -> Result<Option<ClipEntry>> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE entries SET captured_at = ?2 WHERE id = ?1",
+            params![id, now_ms()],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.select_one(&conn, id)
+    }
+
+    /// Newest first.
+    pub fn list(&self) -> Result<Vec<ClipEntry>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM entries ORDER BY captured_at DESC, id DESC LIMIT ?1"
+        ))?;
+        let entries = statement
+            .query_map([MAX_ENTRIES as i64], |row| self.entry_from_row(row))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(entries)
+    }
+
+    pub fn retention_days(&self) -> Result<u32> {
+        let value: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [RETENTION_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .and_then(|v| v.parse().ok())
+            .filter(|days| RETENTION_CHOICES.contains(days))
+            .unwrap_or(DEFAULT_RETENTION_DAYS))
+    }
+
+    /// Saves the retention period and applies it right away. Returns how many
+    /// entries were dropped.
+    pub fn set_retention_days(&self, days: u32) -> Result<usize> {
+        if !RETENTION_CHOICES.contains(&days) {
+            return Err(Error::InvalidRetention(days));
+        }
+        self.lock().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![RETENTION_KEY, days.to_string()],
+        )?;
+        self.purge_expired()
+    }
+
+    /// Drops the entries not copied for longer than the retention period.
+    /// Returns how many were dropped.
+    pub fn purge_expired(&self) -> Result<usize> {
+        self.purge_expired_at(now_ms())
+    }
+
+    fn purge_expired_at(&self, now: i64) -> Result<usize> {
+        let cutoff = now - i64::from(self.retention_days()?) * DAY_MS;
+        let removed = delete_returning_files(
+            &self.lock(),
+            "DELETE FROM entries WHERE captured_at < ?1 RETURNING image_file",
+            [cutoff],
+        )?;
+        let count = removed.len();
+        self.remove_files(removed.into_iter().flatten());
+        Ok(count)
+    }
+
+    /// Empties the history: every row, every image file. Returns how many
+    /// entries were dropped.
+    pub fn clear(&self) -> Result<usize> {
+        let conn = self.lock();
+        let removed = conn.execute("DELETE FROM entries", [])?;
+        // The deleted content must not linger in the write-ahead log either.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        drop(conn);
+
+        for file in fs::read_dir(&self.images_dir)? {
+            let path = file?.path();
+            if let Err(err) = fs::remove_file(&path) {
+                log::warn!("could not delete {}: {err}", path.display());
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let (texts, images, image_bytes): (i64, i64, i64) = self.lock().query_row(
+            "SELECT count(*) FILTER (WHERE kind = 'text'),
+                    count(*) FILTER (WHERE kind = 'image'),
+                    coalesce(sum(bytes), 0)
+             FROM entries",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let db_bytes: u64 = [DB_FILE, WAL_FILE]
+            .iter()
+            .filter_map(|file| fs::metadata(self.dir.join(file)).ok())
+            .map(|meta| meta.len())
+            .sum();
+        Ok(Stats {
+            texts: texts.cast_unsigned(),
+            images: images.cast_unsigned(),
+            disk_bytes: image_bytes.cast_unsigned() + db_bytes,
         })
     }
 
-    /// Adds a capture on top of the history. Content already in the history is
-    /// moved back on top instead of being duplicated.
-    pub fn record(&self, capture: Capture) -> io::Result<ClipEntry> {
-        let hash = content_hash(&capture.content);
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Keeps the rows and the image folder in step after a crash or a manual
+    /// cleanup: rows whose file is gone, and files no row points to, go.
+    fn sweep(&self) -> Result<()> {
+        let conn = self.lock();
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, image_file FROM entries WHERE kind = 'image'")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
 
-        if let Some(pos) = inner.entries.iter().position(|e| e.hash == hash) {
-            let mut entry = inner.entries.remove(pos).expect("position comes from iter");
-            entry.captured_at = now_ms();
-            entry.source_app = capture.source_app;
-            entry.source_bundle_id = capture.source_bundle_id;
-            inner.entries.push_front(entry.clone());
-            return Ok(entry);
+        let mut kept = HashSet::new();
+        for (id, file) in rows {
+            if self.images_dir.join(&file).is_file() {
+                kept.insert(file);
+            } else {
+                log::warn!("image of entry #{id} is missing, dropping the entry");
+                conn.execute("DELETE FROM entries WHERE id = ?1", [id])?;
+            }
         }
+        drop(conn);
 
-        let content = match capture.content {
-            Captured::Text(text) => EntryContent::Text { text },
-            Captured::Image { png, width, height } => {
-                let path = self.images_dir.join(format!("{hash:016x}.png"));
-                fs::write(&path, &png)?;
-                EntryContent::Image {
-                    path,
-                    width,
-                    height,
-                    bytes: png.len(),
-                }
+        for file in fs::read_dir(&self.images_dir)? {
+            let file = file?;
+            if !kept.contains(file.file_name().to_string_lossy().as_ref()) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn select_one(&self, conn: &Connection, id: i64) -> Result<Option<ClipEntry>> {
+        Ok(conn
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM entries WHERE id = ?1"),
+                [id],
+                |row| self.entry_from_row(row),
+            )
+            .optional()?)
+    }
+
+    fn entry_from_row(&self, row: &Row<'_>) -> rusqlite::Result<ClipEntry> {
+        let kind: String = row.get("kind")?;
+        let content = if kind == "image" {
+            let file: String = row.get("image_file")?;
+            let bytes: i64 = row.get("bytes")?;
+            EntryContent::Image {
+                path: self.images_dir.join(file),
+                width: row.get("width")?,
+                height: row.get("height")?,
+                bytes: bytes.cast_unsigned(),
+            }
+        } else {
+            EntryContent::Text {
+                text: row.get("text")?,
             }
         };
-
-        inner.last_id += 1;
-        let entry = ClipEntry {
-            id: inner.last_id,
+        Ok(ClipEntry {
+            id: row.get("id")?,
             content,
-            source_app: capture.source_app,
-            source_bundle_id: capture.source_bundle_id,
-            captured_at: now_ms(),
-            hash,
-        };
-        inner.entries.push_front(entry.clone());
+            source_app: row.get("source_app")?,
+            source_bundle_id: row.get("source_bundle_id")?,
+            captured_at: row.get("captured_at")?,
+        })
+    }
 
-        while inner.entries.len() > MAX_ENTRIES {
-            if let Some(EntryContent::Image { path, .. }) =
-                inner.entries.pop_back().map(|e| e.content)
-                && let Err(err) = fs::remove_file(&path)
+    fn remove_files(&self, files: impl IntoIterator<Item = String>) {
+        for file in files {
+            let path = self.images_dir.join(file);
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != io::ErrorKind::NotFound
             {
                 log::warn!("could not delete {}: {err}", path.display());
             }
         }
-
-        Ok(entry)
-    }
-
-    pub fn get(&self, id: u64) -> Option<ClipEntry> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.entries.iter().find(|e| e.id == id).cloned()
-    }
-
-    /// Moves an entry back on top, as when it is copied again.
-    pub fn touch(&self, id: u64) -> Option<ClipEntry> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let pos = inner.entries.iter().position(|e| e.id == id)?;
-        let mut entry = inner.entries.remove(pos)?;
-        entry.captured_at = now_ms();
-        inner.entries.push_front(entry.clone());
-        Some(entry)
-    }
-
-    /// Newest first.
-    pub fn list(&self) -> Vec<ClipEntry> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.entries.iter().cloned().collect()
     }
 }
 
-fn content_hash(content: &Captured) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    match content {
-        Captured::Text(text) => {
-            0u8.hash(&mut hasher);
-            text.hash(&mut hasher);
-        }
-        Captured::Image { png, .. } => {
-            1u8.hash(&mut hasher);
-            png.hash(&mut hasher);
-        }
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
     }
-    hasher.finish()
+    conn.execute_batch(&format!(
+        "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+    ))
 }
 
-fn now_ms() -> u64 {
+/// Runs a `DELETE … RETURNING image_file` and collects the file names
+/// (`None` for text rows).
+fn delete_returning_files(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<Option<String>>> {
+    conn.prepare(sql)?
+        .query_map(params, |row| row.get(0))?
+        .collect()
+}
+
+/// Only the user may read the history: it can hold anything they copied.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// FNV-1a over a kind byte and the content. Unlike `DefaultHasher`, its
+/// output never changes between Rust releases, which matters now that the
+/// hashes are stored.
+fn content_hash(content: &Captured) -> i64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let (kind, bytes): (u8, &[u8]) = match content {
+        Captured::Text(text) => (0, text.as_bytes()),
+        Captured::Image { png, .. } => (1, png),
+    };
+    let hash = std::iter::once(&kind)
+        .chain(bytes)
+        .fold(OFFSET, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+        });
+    hash.cast_signed()
+}
+
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -176,9 +510,26 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
-    fn temp_images_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("abajoue-test-{name}-{}", std::process::id()))
+    /// A fresh folder per test, removed afterwards.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("abajoue-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
     }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // In the past, so `touch` (which uses the real clock) moves entries forward.
+    const NOW: i64 = 1_700_000_000_000;
 
     fn text(s: &str) -> Capture {
         Capture {
@@ -200,86 +551,260 @@ mod tests {
         }
     }
 
+    fn texts(history: &History) -> Vec<String> {
+        history
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.content {
+                EntryContent::Text { text } => Some(text),
+                EntryContent::Image { .. } => None,
+            })
+            .collect()
+    }
+
+    fn image_path(entry: &ClipEntry) -> PathBuf {
+        match &entry.content {
+            EntryContent::Image { path, .. } => path.clone(),
+            EntryContent::Text { .. } => panic!("expected an image entry"),
+        }
+    }
+
     #[test]
     fn newest_entry_comes_first() {
-        let history = History::new(temp_images_dir("order")).unwrap();
+        let dir = TempDir::new("order");
+        let history = History::open(&dir.0).unwrap();
         history.record(text("a")).unwrap();
         history.record(text("b")).unwrap();
 
-        let texts: Vec<_> = history
-            .list()
-            .into_iter()
-            .map(|e| match e.content {
-                EntryContent::Text { text } => text,
-                EntryContent::Image { .. } => unreachable!(),
-            })
-            .collect();
-        assert_eq!(texts, ["b", "a"]);
+        assert_eq!(texts(&history), ["b", "a"]);
     }
 
     #[test]
     fn copying_again_moves_entry_to_top_without_duplicate() {
-        let history = History::new(temp_images_dir("dedupe")).unwrap();
-        let first = history.record(text("a")).unwrap();
-        history.record(text("b")).unwrap();
-        let again = history.record(text("a")).unwrap();
+        let dir = TempDir::new("dedupe");
+        let history = History::open(&dir.0).unwrap();
+        let first = history.record_at(text("a"), NOW).unwrap();
+        let second = history.record_at(text("b"), NOW + 1).unwrap();
+        let again = history.record_at(text("a"), NOW + 2).unwrap();
 
         assert_eq!(again.id, first.id);
-        let ids: Vec<_> = history.list().iter().map(|e| e.id).collect();
-        assert_eq!(ids, [first.id, first.id + 1]);
+        assert_eq!(again.captured_at, NOW + 2);
+        let ids: Vec<_> = history.list().unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(ids, [first.id, second.id]);
     }
 
     #[test]
     fn touch_moves_entry_to_top_and_keeps_its_source() {
-        let history = History::new(temp_images_dir("touch")).unwrap();
-        let first = history.record(text("a")).unwrap();
-        history.record(text("b")).unwrap();
+        let dir = TempDir::new("touch");
+        let history = History::open(&dir.0).unwrap();
+        let first = history.record_at(text("a"), NOW).unwrap();
+        history.record_at(text("b"), NOW + 1).unwrap();
 
-        let touched = history.touch(first.id).unwrap();
+        let touched = history.touch(first.id).unwrap().unwrap();
 
         assert_eq!(touched.source_bundle_id.as_deref(), Some("com.apple.Notes"));
-        assert!(touched.captured_at >= first.captured_at);
-        assert_eq!(history.list()[0].id, first.id);
-        assert!(history.touch(999).is_none());
-        assert_eq!(history.get(first.id).unwrap().id, first.id);
+        assert!(touched.captured_at > first.captured_at);
+        assert_eq!(history.list().unwrap()[0].id, first.id);
+        assert!(history.touch(999).unwrap().is_none());
+        assert_eq!(history.get(first.id).unwrap().unwrap().id, first.id);
+    }
+
+    #[test]
+    fn emoji_and_accents_survive_the_database() {
+        let dir = TempDir::new("unicode");
+        let history = History::open(&dir.0).unwrap();
+        let value = "Café crème, naïve « ok » ☕️ 🥕 👨‍👩‍👧 🇫🇷 日本語 — fin";
+        history.record(text(value)).unwrap();
+        drop(history);
+
+        assert_eq!(texts(&History::open(&dir.0).unwrap()), [value]);
+    }
+
+    #[test]
+    fn history_survives_a_restart() {
+        let dir = TempDir::new("restart");
+        let history = History::open(&dir.0).unwrap();
+        history.record(text("a")).unwrap();
+        let shot = history.record(image(b"png bytes")).unwrap();
+        drop(history);
+
+        let reopened = History::open(&dir.0).unwrap();
+        let entries = reopened.list().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, shot.id);
+        assert_eq!(fs::read(image_path(&entries[0])).unwrap(), b"png bytes");
+
+        // Ids keep growing: an old id never comes back for another entry.
+        let next = reopened.record(text("b")).unwrap();
+        assert!(next.id > shot.id);
     }
 
     #[test]
     fn image_is_written_as_png_file() {
-        let dir = temp_images_dir("image");
-        let history = History::new(dir.clone()).unwrap();
+        let dir = TempDir::new("image");
+        let history = History::open(&dir.0).unwrap();
         let entry = history.record(image(b"fake png")).unwrap();
 
-        let EntryContent::Image { path, bytes, .. } = entry.content else {
+        let EntryContent::Image { path, bytes, .. } = &entry.content else {
             panic!("expected an image entry");
         };
-        assert!(path.starts_with(&dir));
-        assert_eq!(fs::read(&path).unwrap(), b"fake png");
-        assert_eq!(bytes, 8);
-        fs::remove_dir_all(dir).unwrap();
+        assert!(path.starts_with(dir.0.join(IMAGES_DIR)));
+        assert_eq!(fs::read(path).unwrap(), b"fake png");
+        assert_eq!(*bytes, 8);
     }
 
     #[test]
     fn evicted_image_file_is_deleted() {
-        let dir = temp_images_dir("evict");
-        let history = History::new(dir.clone()).unwrap();
-        let entry = history.record(image(b"oldest")).unwrap();
-        let EntryContent::Image { path, .. } = entry.content else {
-            panic!("expected an image entry");
-        };
+        let dir = TempDir::new("evict");
+        let history = History::open(&dir.0).unwrap();
+        let oldest = history.record_at(image(b"oldest"), NOW).unwrap();
 
         for i in 0..MAX_ENTRIES {
-            history.record(text(&i.to_string())).unwrap();
+            history
+                .record_at(text(&i.to_string()), NOW + 1 + i as i64)
+                .unwrap();
         }
 
-        assert_eq!(history.list().len(), MAX_ENTRIES);
-        assert!(!path.exists());
-        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(history.list().unwrap().len(), MAX_ENTRIES);
+        assert!(history.get(oldest.id).unwrap().is_none());
+        assert!(!image_path(&oldest).exists());
+    }
+
+    #[test]
+    fn expired_entries_and_their_files_are_purged() {
+        let dir = TempDir::new("expire");
+        let history = History::open(&dir.0).unwrap();
+        let old = history.record_at(image(b"old"), NOW - 8 * DAY_MS).unwrap();
+        history.record_at(text("recent"), NOW - DAY_MS).unwrap();
+
+        assert_eq!(history.purge_expired_at(NOW).unwrap(), 1);
+        assert_eq!(texts(&history), ["recent"]);
+        assert!(!image_path(&old).exists());
+    }
+
+    #[test]
+    fn opening_purges_what_expired_meanwhile() {
+        let dir = TempDir::new("expire-open");
+        let history = History::open_at(&dir.0, NOW).unwrap();
+        history.record_at(text("old"), NOW).unwrap();
+        drop(history);
+
+        let later = History::open_at(&dir.0, NOW + 7 * DAY_MS + 1).unwrap();
+        assert!(later.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retention_defaults_to_a_week_and_only_takes_the_offered_choices() {
+        let dir = TempDir::new("retention");
+        let history = History::open(&dir.0).unwrap();
+        assert_eq!(history.retention_days().unwrap(), 7);
+
+        let now = now_ms();
+        history
+            .record_at(text("two days old"), now - 2 * DAY_MS)
+            .unwrap();
+        history.record_at(text("fresh"), now).unwrap();
+
+        assert_eq!(history.set_retention_days(1).unwrap(), 1);
+        assert_eq!(history.retention_days().unwrap(), 1);
+        assert_eq!(texts(&history), ["fresh"]);
+
+        for days in [0, 5, 30] {
+            assert!(matches!(
+                history.set_retention_days(days),
+                Err(Error::InvalidRetention(_))
+            ));
+        }
+        drop(history);
+        assert_eq!(History::open(&dir.0).unwrap().retention_days().unwrap(), 1);
+    }
+
+    #[test]
+    fn clear_empties_everything() {
+        let dir = TempDir::new("clear");
+        let history = History::open(&dir.0).unwrap();
+        history.record(text("a")).unwrap();
+        let shot = history.record(image(b"png")).unwrap();
+        fs::write(dir.0.join(IMAGES_DIR).join("stray.png"), b"x").unwrap();
+
+        assert_eq!(history.clear().unwrap(), 2);
+        assert!(history.list().unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.0.join(IMAGES_DIR)).unwrap().count(), 0);
+        let stats = history.stats().unwrap();
+        assert_eq!((stats.texts, stats.images), (0, 0));
+
+        let next = history.record(text("b")).unwrap();
+        assert!(next.id > shot.id);
+    }
+
+    #[test]
+    fn stats_count_each_kind_and_the_disk_space() {
+        let dir = TempDir::new("stats");
+        let history = History::open(&dir.0).unwrap();
+        history.record(text("a")).unwrap();
+        history.record(text("b")).unwrap();
+        history.record(image(&[0; 5000])).unwrap();
+
+        let stats = history.stats().unwrap();
+        assert_eq!((stats.texts, stats.images), (2, 1));
+        assert!(stats.disk_bytes > 5000);
+    }
+
+    #[test]
+    fn opening_drops_rows_without_file_and_files_without_row() {
+        let dir = TempDir::new("sweep");
+        let history = History::open(&dir.0).unwrap();
+        let lost = history.record(image(b"lost")).unwrap();
+        let kept = history.record(image(b"kept")).unwrap();
+        drop(history);
+        fs::remove_file(image_path(&lost)).unwrap();
+        let stray = dir.0.join(IMAGES_DIR).join("stray.png");
+        fs::write(&stray, b"x").unwrap();
+
+        let history = History::open(&dir.0).unwrap();
+        let ids: Vec<_> = history.list().unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(ids, [kept.id]);
+        assert!(!stray.exists());
+        assert!(image_path(&kept).exists());
+    }
+
+    #[test]
+    fn database_shrinks_and_zeroes_what_it_deletes() {
+        let dir = TempDir::new("pragmas");
+        let history = History::open(&dir.0).unwrap();
+        let conn = history.lock();
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        let secure_delete: i64 = conn
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((auto_vacuum, secure_delete), (1, 1));
+    }
+
+    #[test]
+    fn content_hash_is_stable_across_releases() {
+        // FNV-1a of [0] + "Café ☕️" in UTF-8: must never change, the hashes
+        // of the stored entries depend on it.
+        assert_eq!(
+            content_hash(&Captured::Text("Café ☕️".into())),
+            -8_347_814_095_649_035_490
+        );
+        assert_ne!(
+            content_hash(&Captured::Text("abc".into())),
+            content_hash(&Captured::Image {
+                png: b"abc".to_vec(),
+                width: 1,
+                height: 1
+            })
+        );
     }
 
     #[test]
     fn serializes_for_the_frontend() {
-        let history = History::new(temp_images_dir("json")).unwrap();
+        let dir = TempDir::new("json");
+        let history = History::open(&dir.0).unwrap();
         let entry = history.record(text("hello")).unwrap();
         let json = serde_json::to_value(&entry).unwrap();
 
@@ -287,5 +812,9 @@ mod tests {
         assert_eq!(json["text"], "hello");
         assert_eq!(json["sourceBundleId"], "com.apple.Notes");
         assert!(json.get("hash").is_none());
+
+        let stats = serde_json::to_value(history.stats().unwrap()).unwrap();
+        assert_eq!(stats["texts"], 1);
+        assert!(stats["diskBytes"].as_u64().unwrap() > 0);
     }
 }
