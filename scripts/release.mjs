@@ -6,8 +6,10 @@
 //     a `feat` the minor, anything else the patch;
 //   build (CFBundleVersion)  the number of commits on main, which only grows.
 //
-// Also writes the release notes. On GitHub Actions, the step outputs
-// `version`, `build`, `tag` and `notes` (the notes file) feed the next steps.
+// Also writes the release notes, and a summary of them (the change sections
+// alone, which the updater shows next to the new version). On GitHub Actions,
+// the step outputs `version`, `build`, `tag`, `notes` and `summary` (the two
+// files) feed the next steps.
 //
 //   node scripts/release.mjs   # dry run: prints the plan and the notes
 //
@@ -67,7 +69,7 @@ const SECTIONS = [
 
 const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
-function releaseNotes({ version, build, previous, commits }) {
+function changeSections(commits) {
   const lines = [];
   const left = new Set(commits);
   for (const [title, takes] of SECTIONS) {
@@ -76,10 +78,23 @@ function releaseNotes({ version, build, previous, commits }) {
     items.forEach((c) => left.delete(c));
     lines.push(`## ${title}`, "", ...items.map((c) => `- ${capitalize(c.description)}`), "");
   }
+  return lines;
+}
+
+// Empty when every commit is one that stays out of the notes.
+function releaseSummary(commits) {
+  const text = changeSections(commits).join("\n").trimEnd();
+  return text === "" ? "" : `${text}\n`;
+}
+
+function releaseNotes({ version, build, previous, commits }) {
+  const lines = changeSections(commits);
 
   const dmg = `Abajoue_${version}_aarch64.dmg`;
   lines.push(
     "## Install",
+    "",
+    "From this version on, an installed Abajoue offers new versions by itself and installs them on a click. The DMG is for a first install or a reinstall:",
     "",
     `1. Download \`${dmg}\` below (Apple Silicon).`,
     "2. Open it and drag **Abajoue** to **Applications** (replace the old copy if there is one). Your history is kept.",
@@ -87,7 +102,7 @@ function releaseNotes({ version, build, previous, commits }) {
     "   ```bash",
     "   xattr -dr com.apple.quarantine /Applications/Abajoue.app",
     "   ```",
-    "4. macOS ties the **Accessibility** permission to this exact build: remove Abajoue from **System Settings › Privacy & Security › Accessibility** and add it again, otherwise ↵ only copies.",
+    "4. macOS ties the **Accessibility** permission to this exact build, so this is needed after every update too (the app reminds you): remove Abajoue from **System Settings › Privacy & Security › Accessibility** and add it again, otherwise ↵ only copies.",
     "",
     "## Details",
     "",
@@ -112,16 +127,19 @@ if (commits.length === 0) {
 const version = nextVersion(previous, commits);
 const build = git("rev-list", "--count", "HEAD");
 const tag = `v${version}`;
-const notes = join(process.env.RUNNER_TEMP ?? tmpdir(), "abajoue-release-notes.md");
+const dir = process.env.RUNNER_TEMP ?? tmpdir();
+const notes = join(dir, "abajoue-release-notes.md");
+const summary = join(dir, "abajoue-release-summary.md");
 const text = releaseNotes({ version, build, previous, commits });
 writeFileSync(notes, text);
+writeFileSync(summary, releaseSummary(commits));
 
 console.log(`${previous ?? "(no tag)"} → ${tag}, build ${build}, from ${commits.length} commits`);
-console.log(`Release notes in ${notes}:\n\n${text}`);
+console.log(`Release notes in ${notes} (summary in ${summary}):\n\n${text}`);
 
 if (process.env.GITHUB_OUTPUT) {
   appendFileSync(
     process.env.GITHUB_OUTPUT,
-    `version=${version}\nbuild=${build}\ntag=${tag}\nnotes=${notes}\n`,
+    `version=${version}\nbuild=${build}\ntag=${tag}\nnotes=${notes}\nsummary=${summary}\n`,
   );
 }
