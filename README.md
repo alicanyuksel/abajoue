@@ -75,7 +75,7 @@ Releases live on GitHub: [github.com/alicanyuksel/abajoue/releases](https://gith
    ```bash
    xattr -dr com.apple.quarantine /Applications/Abajoue.app
    ```
-4. Grant **Accessibility** in **System Settings › Privacy & Security › Accessibility** to enable auto-paste. macOS asks the first time you press `↵`. Until it is granted, `↵` only copies the entry and you paste it yourself with `⌘V`. After each update, remove Abajoue from that list and add it again: the app reminds you (see [Known limitations](#known-limitations)).
+4. Grant **Accessibility** in **System Settings › Privacy & Security › Accessibility** to enable auto-paste. macOS asks the first time you press `↵`. Until it is granted, `↵` only copies the entry and you paste it yourself with `⌘V`. You grant it once: updates keep it, because every release is signed with the same certificate (only when coming from 0.5.0 or older, or if the certificate is ever replaced, does it have to be granted once more: the app reminds you, see [Known limitations](#known-limitations)).
 5. If Maccy is running with its default `⇧⌘C`, quit it or change its shortcut: only one app can own a global shortcut, and Abajoue's is fixed for now. Abajoue keeps running without it, so the menu bar icon still works.
 
 Tip: to start Abajoue at login, add it under **System Settings › General › Login Items**.
@@ -87,7 +87,7 @@ Tip: to start Abajoue at login, add it under **System Settings › General › L
 Your history stays on your Mac. Abajoue has no analytics and no telemetry, and nothing from the history ever leaves the Mac.
 
 - **The only network access is for updates.** Abajoue reads `latest.json` from github.com one minute after it starts, then every 6 hours, and downloads an update only after you click. GitHub sees those requests like any download: your IP address, and a user agent that names Tauri's updater (`tauri-plugin-updater/<version>`), not Abajoue's version. Nothing you copied is part of them.
-- **Updates are signed.** Each one is signed with a key (minisign, Ed25519) made for this project, whose public half is built into the app. Abajoue refuses an archive whose signature does not match, whichever server it comes from, and one signed for another version than the one announced, so an old release cannot be passed off as a new one. This is unrelated to Apple's code signing: the app itself is still only ad-hoc signed.
+- **Updates are signed.** Each one is signed with a key (minisign, Ed25519) made for this project, whose public half is built into the app. Abajoue refuses an archive whose signature does not match, whichever server it comes from, and one signed for another version than the one announced, so an old release cannot be passed off as a new one. This is unrelated to the code signature of the app itself, which uses a self-signed certificate (see [Releases](#releases)).
 - **Where the history lives.** In `~/Library/Application Support/com.alicanyuksel.abajoue/`: a SQLite database (`history.sqlite3`) and an `images/` folder, both encrypted (see below). Only your user account can open that folder.
 - **How long.** Each copy is deleted once you have not used it for the chosen period (1 week by default, at most), and there are never more than 200. Deleted entries are overwritten in the database, not just unlinked, and the file shrinks back.
 - **Clearing it.** **Vider l'historique…** in the settings or in the menu bar menu deletes every entry and every capture file. What is on the clipboard right now stays there.
@@ -119,7 +119,7 @@ Abajoue is young. Here is what it does not do yet.
 - **Only copies made while Abajoue runs are captured.** Start it at login (tip above) to miss nothing.
 - **Apple Silicon only** for now, and the app is **not signed with an Apple Developer ID or notarized** (see [Install](#install)).
 - **Auto-paste relies on the physical position of the V key.** It works on QWERTY, AZERTY, QWERTZ and Turkish Q layouts, not on Dvorak or Colemak. There, use `⌥↵` and paste yourself.
-- **Accessibility must be granted again after each update** (and each rebuild). The app is only ad-hoc signed, so macOS stops honoring the grant for a new build: the switch stays on but does nothing, and `↵` only copies. Remove Abajoue from the Accessibility list and add it again. After an update, Abajoue shows a reminder with an **Ouvrir Accessibilité** button.
+- **Accessibility is granted once, and survives updates, with two exceptions.** Releases are signed with a self-signed certificate made for this project (not an Apple Developer ID), and macOS ties the permission to that signature, so a new release keeps it. It has to be granted once more when you come from 0.5.0 or older (signed ad hoc), or if the certificate is ever replaced. Until then the switch stays on but does nothing, and `↵` only copies: remove Abajoue from the Accessibility list and add it again. After such an update, Abajoue shows a reminder with an **Ouvrir Accessibilité** button. Builds made locally with `pnpm tauri build` are still signed ad hoc, so they lose it on every rebuild.
 - **Text and images only.** No files and no rich text: texts come back as plain text.
 - **Secret detection knows formats, not passwords.** API keys and tokens are recognized by their shape. A plain password copied from a website is not, unless its app is ignored or marks the copy. A copy from a password manager's browser extension comes from the browser, so it relies on the extension's marker. Example URLs such as `postgres://user:pass@host` count as secrets.
 - **The history belongs to this Mac.** Its key lives in this Mac's Secure Enclave: on another Mac, after a restore, or if the chip is reset, the history can no longer be read. Abajoue then offers to start over with an empty one.
@@ -132,7 +132,7 @@ Prerequisites: macOS 13 or newer, Xcode (the Swift toolchain builds the Secure E
 ```bash
 pnpm install
 pnpm tauri dev     # run the app with hot reload
-pnpm tauri build   # bundle it, output in src-tauri/target/release/bundle/
+pnpm tauri build   # bundle it (signed ad hoc), output in src-tauri/target/release/bundle/
 ```
 
 **UI work in a browser.** `pnpm dev` alone serves the interface on <http://localhost:1420> with demo data (`src/lib/mock.ts`), no native shell needed. It is handy for polishing the UI, but copy, paste, the popup and the menu bar only exist in the real app.
@@ -150,8 +150,8 @@ cargo test -- --ignored    # clipboard round trips (they overwrite the system cl
 Every push to `main` that touches the app (`src/`, `src-tauri/`, the package or Vite files) publishes a new release, with no manual step. The [Release workflow](.github/workflows/release.yml) runs on a GitHub-hosted Apple Silicon runner. It:
 
 1. computes the next version with [`scripts/release.mjs`](scripts/release.mjs), from the [Conventional Commits](https://www.conventionalcommits.org) since the last `v*` tag: a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) bumps the major, a `feat` the minor, anything else the patch. The build number (`CFBundleVersion`) is the number of commits on `main`, so it only grows;
-2. runs the tests, builds the app and the DMG with that version, ad-hoc signed, and the update archive, signed with the updater key (below);
-3. creates the tag and the GitHub release, with notes grouped from the commit subjects, the SHA-256 of the DMG and of the archive, and these files:
+2. runs the tests, builds the app and the DMG with that version, signed with the project's self-signed certificate (below), and the update archive, signed with the updater key (below). It stops if the built app does not carry the certificate's signature;
+3. creates the tag and the GitHub release, with notes grouped from the commit subjects, the SHA-256 of the DMG and of the archive, the SHA-1 of the signing certificate, and these files:
    - `Abajoue_<version>_aarch64.dmg`: for a first install or a reinstall;
    - `Abajoue_<version>_aarch64.app.tar.gz`: the update archive that installed copies download;
    - `latest.json`: what installed copies read to find it (version, notes, date, archive URL and signature), built by [`scripts/updater-manifest.mjs`](scripts/updater-manifest.mjs). The app always reads the one attached to the latest release.
@@ -172,6 +172,25 @@ The public half is in `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`, b
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: the password chosen when generating it.
 
 Keep a copy of the key file and its password somewhere safe, such as a password manager. If the private key is lost, installed copies refuse any update signed with a new one and can no longer be updated: each needs one manual reinstall from the DMG, which carries the new public key.
+
+**The signing certificate.** The app is signed with a self-signed certificate made for this project, not with an Apple Developer ID. It buys one thing: macOS ties the Accessibility permission to the app's signature, and a signature that is the same from one release to the next lets updates keep the permission (an ad hoc signature is the hash of one build, so each update lost it). Gatekeeper and notarization are unchanged: no one trusts this certificate and the app is not notarized, so the first launch is still blocked (see [Install](#install)). Local builds with `pnpm tauri build` stay ad hoc.
+
+The certificate lives in two repository secrets, both required by the workflow (it stops at once when one is empty):
+
+- `CODESIGN_CERTIFICATE`: the certificate and its private key, as a `.p12` file encoded in base64;
+- `CODESIGN_CERTIFICATE_PASSWORD`: the password of that file.
+
+Create them with [`scripts/make-signing-cert.sh`](scripts/make-signing-cert.sh), once, on your Mac. It needs the GitHub CLI, logged in (`gh auth login`):
+
+```bash
+scripts/make-signing-cert.sh
+```
+
+It makes the certificate (valid for 10 years), stores both secrets with `gh` and prints the certificate's name, SHA-1 fingerprint and expiry date. Nothing is kept on the Mac: its temporary files are deleted when it ends, and the private key only exists in the secret. Each release then lists the fingerprint in its notes, and the workflow fails if the built app is not signed with that certificate.
+
+Why not Tauri's `APPLE_CERTIFICATE`? Tauri only resolves identities issued by Apple there (names that start with "Developer ID Application:", "Apple Development:"...), so a self-signed certificate fails. The workflow imports the certificate into a temporary keychain itself and gives Tauri its fingerprint through `APPLE_SIGNING_IDENTITY`.
+
+Replacing the certificate has a cost: a new certificate is a new identity for macOS, so every installed copy has to be granted Accessibility once more. That is why the script refuses to run when the secret already exists, unless you pass `--replace`: replace the certificate only when you have to, such as before it expires. Losing it costs no more than that: nothing needs to be backed up, run the script again (with `--replace` if the old secrets are still there).
 
 **Brand assets.** The original images are in `assets/brand/`. To regenerate the derived assets (app icon, menu bar glyph, header hamster), from the repo root:
 
@@ -209,6 +228,7 @@ src-tauri/swift/          Swift package: the two calls that need the Secure Encl
 scripts/brand-assets.swift   builds the icons from assets/brand/
 scripts/release.mjs          next version, build number and release notes, from git
 scripts/updater-manifest.mjs latest.json for the updater: version, notes, archive URL and signature
+scripts/make-signing-cert.sh makes the self-signed signing certificate and stores it in the GitHub secrets
 .github/workflows/release.yml  push to main → tested, built and published release
 ```
 
