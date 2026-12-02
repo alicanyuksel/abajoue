@@ -28,7 +28,10 @@ export type UpdateState = {
   status: UpdateStatus;
   /**
    * Just updated, and macOS no longer lets this build paste: Abajoue has to be
-   * removed from the Accessibility list and added again.
+   * removed from the Accessibility list and added again. The permission follows
+   * the app's signature and releases share one certificate, so this shows once:
+   * when coming from a version signed ad hoc (0.5.0 or older), or if the
+   * certificate changes.
    */
   reauthorizePaste: boolean;
 };
