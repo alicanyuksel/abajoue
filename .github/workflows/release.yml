@@ -1,8 +1,12 @@
 # Every push to main that changes the app ships a new release: version and
 # build number come from the git history (see scripts/release.mjs), the DMG is
-# built on Apple Silicon, signed ad hoc and attached to a GitHub release, along
-# with the signed update archive and the latest.json that installed copies read
-# to find it (see scripts/updater-manifest.mjs).
+# built on Apple Silicon, signed with the project's self-signed certificate (see
+# scripts/make-signing-cert.sh) and attached to a GitHub release, along with the
+# signed update archive and the latest.json that installed copies read to find
+# it (see scripts/updater-manifest.mjs). Every release is signed with that same
+# certificate because macOS ties the Accessibility permission to the app's
+# signature: with one that never changes, the permission survives updates (an
+# ad hoc signature is the hash of one build, so each update would lose it).
 name: Release
 
 on:
@@ -51,14 +55,24 @@ jobs:
         id: plan
         run: node scripts/release.mjs
 
-      # Without the key, `tauri build` only fails once everything is compiled,
-      # minutes in. Never echo it: only test that it is there.
-      - name: Check the updater signing key
+      # Without these secrets, the build only fails once everything is compiled,
+      # minutes in. Never echo them: only test that they are there.
+      - name: Check the signing secrets
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          CODESIGN_CERTIFICATE: ${{ secrets.CODESIGN_CERTIFICATE }}
+          CODESIGN_CERTIFICATE_PASSWORD: ${{ secrets.CODESIGN_CERTIFICATE_PASSWORD }}
         run: |
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "::error::The TAURI_SIGNING_PRIVATE_KEY secret is empty or missing. Without it the update archive cannot be signed and installed copies would never see this release. Add it (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD) in Settings > Secrets and variables > Actions; see Releases in the README."
+            exit 1
+          fi
+          if [ -z "$CODESIGN_CERTIFICATE" ]; then
+            echo "::error::The CODESIGN_CERTIFICATE secret is empty or missing. Without it the app cannot be signed with the project's certificate and installed copies would lose their Accessibility permission. Make it with scripts/make-signing-cert.sh; see Releases in the README."
+            exit 1
+          fi
+          if [ -z "$CODESIGN_CERTIFICATE_PASSWORD" ]; then
+            echo "::error::The CODESIGN_CERTIFICATE_PASSWORD secret is empty or missing. Without it the signing certificate cannot be opened. Make both secrets again with scripts/make-signing-cert.sh --replace; see Releases in the README."
             exit 1
           fi
 
@@ -78,17 +92,90 @@ jobs:
           pnpm build
           cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      # The only step that sees the signing key: `createUpdaterArtifacts` makes
+      # The certificate is imported here and not through Tauri's
+      # APPLE_CERTIFICATE: Tauri only resolves identities whose name starts with
+      # one of Apple's ("Developer ID Application:", "Apple Development:"...), so
+      # a self-signed certificate fails there. Tauri is only given the identity
+      # (APPLE_SIGNING_IDENTITY, below) and runs `codesign` with it. `codesign`
+      # looks identities up on the keychain search list, so the new keychain has
+      # to be on it. The certificate is trusted by nothing, which does not matter
+      # to `codesign`: `find-identity` lists it as not trusted and still returns
+      # it. The runner is discarded after the job, so nothing is cleaned up.
+      - name: Import the code signing certificate
+        id: codesign
+        env:
+          CODESIGN_CERTIFICATE: ${{ secrets.CODESIGN_CERTIFICATE }}
+          CODESIGN_CERTIFICATE_PASSWORD: ${{ secrets.CODESIGN_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/abajoue-signing.keychain-db"
+          p12="$RUNNER_TEMP/abajoue-signing.p12"
+          kp=$(/usr/bin/openssl rand -hex 24)
+
+          # Stays unlocked for 2 hours, longer than a job lasts, so it cannot
+          # lock in the middle of the build.
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 7200 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+
+          printf '%s' "$CODESIGN_CERTIFICATE" | base64 --decode > "$p12"
+          security import "$p12" -k "$kc" -f pkcs12 -P "$CODESIGN_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          # Lets `codesign` use the key without a prompt nobody could answer.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" > /dev/null
+
+          # In front of the keychains already there (the login one, in
+          # particular): `security list-keychains -s` replaces the whole list.
+          keychains=("$kc")
+          while IFS= read -r line; do
+            line=${line#*\"}
+            line=${line%\"*}
+            if [ -n "$line" ]; then keychains+=("$line"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
+
+          found=$(security find-identity -p codesigning "$kc" || true)
+          identity=$(awk '$1 == "1)" { print $2; exit }' <<< "$found")
+          if ! [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            echo "::error::No code signing identity in the imported certificate. CODESIGN_CERTIFICATE may not be a base64 .p12 with a private key, or its password may not match: make both again with scripts/make-signing-cert.sh --replace."
+            exit 1
+          fi
+          echo "Signing with the certificate whose SHA-1 is $identity"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+      # The only step that sees the updater key: `createUpdaterArtifacts` makes
       # Tauri sign the .app.tar.gz with it and write the .sig next to the archive.
+      # APPLE_SIGNING_IDENTITY, the certificate imported above, overrides the
+      # ad hoc `signingIdentity` of tauri.conf.json, which local builds keep:
+      # Tauri then signs the .app with `codesign`, before the DMG and the archive
+      # are made from it.
       - name: Build the app, the DMG and the update archive
         env:
           VERSION: ${{ steps.plan.outputs.version }}
           BUILD: ${{ steps.plan.outputs.build }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.codesign.outputs.identity }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           config=$(printf '{"version":"%s","bundle":{"createUpdaterArtifacts":true,"macOS":{"bundleVersion":"%s"}}}' "$VERSION" "$BUILD")
           pnpm tauri build --bundles app,dmg --config "$config"
+
+      # The Accessibility permission follows the signature: an installed copy
+      # only keeps it if the new build has the same designated requirement.
+      # Better to stop here than to publish a release that silently drops it.
+      - name: Check the signature
+        env:
+          IDENTITY: ${{ steps.codesign.outputs.identity }}
+        run: |
+          app="src-tauri/target/release/bundle/macos/Abajoue.app"
+          codesign --verify --strict --verbose=2 "$app"
+          requirement=$(codesign -d -r- "$app" 2>&1)
+          expected="certificate leaf = H\"$(printf '%s' "$IDENTITY" | tr '[:upper:]' '[:lower:]')\""
+          if ! grep -qF -- "$expected" <<< "$requirement"; then
+            echo "::error::The app is not signed with the project's certificate: its designated requirement should contain '$expected'. Published as is, this release would make every installed copy lose its Accessibility permission."
+            echo "$requirement"
+            exit 1
+          fi
+          echo "$requirement"
 
       - name: Publish the release
         env:
@@ -97,6 +184,7 @@ jobs:
           TAG: ${{ steps.plan.outputs.tag }}
           NOTES: ${{ steps.plan.outputs.notes }}
           SUMMARY: ${{ steps.plan.outputs.summary }}
+          IDENTITY: ${{ steps.codesign.outputs.identity }}
         run: |
           bundle="src-tauri/target/release/bundle"
           dmg="$bundle/dmg/Abajoue_${VERSION}_aarch64.dmg"
@@ -117,6 +205,7 @@ jobs:
 
           printf -- '- SHA-256 of the DMG: `%s`\n' "$(shasum -a 256 "$dmg" | cut -d' ' -f1)" >> "$NOTES"
           printf -- '- SHA-256 of the update archive: `%s`\n' "$(shasum -a 256 "$bundle/macos/$asset" | cut -d' ' -f1)" >> "$NOTES"
+          printf -- '- SHA-1 of the signing certificate: `%s`\n' "$IDENTITY" >> "$NOTES"
           gh release create "$TAG" "$dmg" "$bundle/macos/$asset" "$manifest" \
             --target "$GITHUB_SHA" \
             --title "Abajoue $VERSION" \

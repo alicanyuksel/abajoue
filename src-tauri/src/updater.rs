@@ -95,7 +95,8 @@ pub struct UpdateState {
     /// The version that is running.
     pub current: String,
     pub status: Status,
-    /// Just updated, and Accessibility no longer works for this build: see
+    /// Just updated, and Accessibility no longer works for this build, because
+    /// it follows the app's signature and that changed: see
     /// [`needs_reauthorization`].
     pub reauthorize_paste: bool,
 }
@@ -329,11 +330,14 @@ fn notes_url(version: &str) -> String {
     format!("{RELEASES_URL}/v{version}")
 }
 
-/// After an update, the "just updated" reminder is due: the app is signed ad
-/// hoc, so macOS ties the Accessibility permission to the exact build. The
-/// switch in System Settings stays on but does nothing, and `↵` only copies
-/// until the user removes Abajoue from the list and adds it again. Once
-/// macOS trusts the app again, the reminder goes away on its own.
+/// After an update, the "just updated" reminder is due when macOS no longer
+/// trusts the app: the Accessibility permission follows the app's signature.
+/// Releases all share one certificate, so an update keeps it and the reminder
+/// shows once: when coming from a version signed ad hoc (0.5.0 or older, whose
+/// signature was the hash of that exact build), or if the certificate is ever
+/// replaced. The switch in System Settings then stays on but does nothing, and
+/// `↵` only copies until the user removes Abajoue from the list and adds it
+/// again. Once macOS trusts the app again, the reminder goes away on its own.
 fn needs_reauthorization(previous: Option<&str>, current: &str, trusted: bool) -> bool {
     previous.is_some_and(|previous| previous != current) && !trusted
 }

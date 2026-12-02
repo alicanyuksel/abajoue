@@ -98,16 +98,16 @@ function releaseNotes({ version, build, previous, commits }) {
     "",
     `1. Download \`${dmg}\` below (Apple Silicon).`,
     "2. Open it and drag **Abajoue** to **Applications** (replace the old copy if there is one). Your history is kept.",
-    "3. The app is ad-hoc signed, not notarized: after a first blocked launch, click **Open Anyway** in **System Settings › Privacy & Security**, or run:",
+    "3. The app is signed with a self-signed certificate made for this project, not notarized by Apple: after a first blocked launch, click **Open Anyway** in **System Settings › Privacy & Security**, or run:",
     "   ```bash",
     "   xattr -dr com.apple.quarantine /Applications/Abajoue.app",
     "   ```",
-    "4. macOS ties the **Accessibility** permission to this exact build, so this is needed after every update too (the app reminds you): remove Abajoue from **System Settings › Privacy & Security › Accessibility** and add it again, otherwise ↵ only copies.",
+    "4. Grant **Accessibility** once in **System Settings › Privacy & Security › Accessibility** so that ↵ pastes, otherwise it only copies. Updates keep it, because every release is signed with the same certificate. Coming from 0.5.0 or older (signed ad hoc), remove Abajoue from that list and add it again one last time: the app reminds you.",
     "",
     "## Details",
     "",
     `- Version **${version}**, build **${build}** (\`CFBundleShortVersionString\` / \`CFBundleVersion\`)`,
-    "- macOS, arm64, ad-hoc signature, built by GitHub Actions",
+    "- macOS, arm64, signed with the project's self-signed certificate, built by GitHub Actions",
   );
 
   const repo = process.env.GITHUB_REPOSITORY;
