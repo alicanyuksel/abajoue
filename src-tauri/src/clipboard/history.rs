@@ -60,6 +60,7 @@ const WAL_FILE: &str = "history.sqlite3-wal";
 const IMAGES_DIR: &str = "images";
 const RETENTION_KEY: &str = "retention_days";
 const LOCK_AFTER_KEY: &str = "lock_after";
+const LAST_VERSION_KEY: &str = "last_version";
 /// Set by the migration to version 3 until the database file and its log
 /// were rewritten without the plaintext it used to hold (see `scrub`).
 const SCRUB_PENDING_KEY: &str = "scrub_pending";
@@ -905,6 +906,32 @@ impl History {
             params![LOCK_AFTER_KEY, after.key()],
         )?;
         Ok(())
+    }
+}
+
+/// The version of Abajoue that ran last, in the same table. It is not secret,
+/// so, like the settings above, it can be read and written while the history is
+/// locked: the "just updated" reminder is shown before anyone unlocks.
+impl History {
+    /// Records that `version` is the one running and returns the one recorded
+    /// before: `None` the first time (and for a history from before this was
+    /// kept), the same version after a plain restart, another one after an
+    /// update.
+    pub fn swap_last_version(&self, version: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let previous = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [LAST_VERSION_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![LAST_VERSION_KEY, version],
+        )?;
+        Ok(previous)
     }
 }
 
@@ -2817,6 +2844,40 @@ mod tests {
                 .unwrap();
             assert_eq!(history.lock_after().unwrap(), LockAfter::DEFAULT);
         }
+    }
+
+    #[test]
+    fn the_last_version_is_swapped_for_the_running_one_even_while_locked() {
+        let dir = TempDir::new("last-version");
+        // Locked, as at launch: the version is not secret and needs no key.
+        let history = open(&dir);
+        assert_eq!(history.swap_last_version("0.4.0").unwrap(), None);
+        assert_eq!(
+            history.swap_last_version("0.4.0").unwrap().as_deref(),
+            Some("0.4.0")
+        );
+        assert_eq!(
+            history.swap_last_version("0.5.0").unwrap().as_deref(),
+            Some("0.4.0")
+        );
+        drop(history);
+
+        // The next launch finds what the last one left.
+        assert_eq!(
+            open(&dir).swap_last_version("0.5.0").unwrap().as_deref(),
+            Some("0.5.0")
+        );
+    }
+
+    #[test]
+    fn the_last_version_does_not_touch_the_other_settings() {
+        let dir = TempDir::new("last-version-and-settings");
+        let history = open(&dir);
+        history.set_lock_after(LockAfter::Always).unwrap();
+        history.set_retention_days(3).unwrap();
+        history.swap_last_version("0.4.0").unwrap();
+        assert_eq!(history.lock_after().unwrap(), LockAfter::Always);
+        assert_eq!(history.retention_days().unwrap(), 3);
     }
 
     #[test]

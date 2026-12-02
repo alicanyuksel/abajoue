@@ -18,6 +18,7 @@ use objc2_core_graphics::{
     CGEvent, CGEventFilterMask, CGEventFlags, CGEventSource, CGEventSourceStateID,
     CGEventSuppressionState, CGEventTapLocation,
 };
+use tauri::AppHandle;
 
 /// `kVK_ANSI_V`: where V sits on QWERTY, AZERTY, QWERTZ and Turkish Q.
 const KEY_V: u16 = 9;
@@ -26,14 +27,25 @@ const KEY_V: u16 = 9;
 const LEFT_COMMAND: u64 = 0x08;
 /// How long the previous app gets to come back in front.
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(800);
+/// The Accessibility list in System Settings (a link only the system handles,
+/// so the webview's opener permission does not cover it).
+const ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 static PROMPTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether macOS lets Abajoue send keystrokes right now. Unlike
+/// [`is_allowed`], it never shows the system dialog, so it can be asked at any
+/// time, for instance to know whether a reminder is needed.
+pub fn is_trusted() -> bool {
+    // SAFETY: plain C call with no argument.
+    unsafe { AXIsProcessTrusted() }
+}
 
 /// True when macOS lets Abajoue send keystrokes. The first time it does not,
 /// macOS shows its own dialog pointing to the right setting.
 pub fn is_allowed() -> bool {
-    // SAFETY: plain C call with no argument.
-    if unsafe { AXIsProcessTrusted() } {
+    if is_trusted() {
         return true;
     }
     log::warn!("auto-paste needs Accessibility: copied only");
@@ -45,6 +57,16 @@ pub fn is_allowed() -> bool {
         unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) };
     }
     false
+}
+
+/// Opens System Settings on the Accessibility list, where the user grants the
+/// permission (or, after an update, removes Abajoue and adds it again).
+pub fn open_settings(app: &AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    app.opener()
+        .open_url(ACCESSIBILITY_SETTINGS_URL, None::<&str>)
+        .map_err(|err| err.to_string())
 }
 
 /// Brings `target` back in front, then sends it ⌘V. Runs on its own thread:
