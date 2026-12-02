@@ -21,6 +21,17 @@ Abajoue remembers everything you copy. Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>C<
 
 **Why the name?** *Abajoues* (ah-bah-ZHOO) is French for a hamster's cheek pouches, where it stores food for later. Abajoue does the same with what you copy: one cheek for texts, one for screenshots.
 
+## Security at a glance
+
+A clipboard history ends up holding passwords, private messages and screenshots. Abajoue is built so that it does not leak them:
+
+- **Encrypted on disk.** Every text, image and source app name is sealed with AES-256-GCM. The key that opens the history lives in your Mac's Secure Enclave and never leaves it: copying the files gets nobody anything.
+- **Opened by Touch ID.** The history stays locked until you authenticate with Touch ID (or your Mac password). It locks again after 10 minutes by default, and at once when the screen locks or the Mac goes to sleep.
+- **Secrets never stored.** Copies from password managers, and any text holding an API key, a token or a private key, are dropped before anything is written.
+- **Nothing leaves your Mac.** No account, no cloud, no analytics, no telemetry. The only network request is the update check, and every update is signed.
+
+How each of these works, and what they do not cover: [Security and privacy](#security-and-privacy).
+
 ## Features
 
 - **Lives in the menu bar.** No Dock icon, no window in your way. Click the hamster icon to open the popup, right-click it for a small menu: open Abajoue, settings, clear the history, lock the history, quit (the labels are in French).
@@ -36,7 +47,7 @@ Abajoue remembers everything you copy. Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>C<
   - is marked concealed, transient or auto-generated (the [nspasteboard.org](http://nspasteboard.org) convention, plus the older markers Maccy also honors);
   - comes from an ignored app: NordPass, Passwords, Keychain Access, 1Password, Bitwarden, KeePassXC, Proton Pass and Enpass out of the box, and you can add or remove apps in the settings;
   - holds an API key, a token or a private key anywhere in its text: Anthropic, OpenAI, Google/Gemini, GitHub, GitLab, AWS, Stripe, Slack, Hugging Face, Groq, xAI, npm, SendGrid, PEM and OpenSSH private keys, JWTs, and URLs with a password in them.
-- **Encrypted, and opened by your finger.** Everything Abajoue stores is encrypted with a key that lives in your Mac's Secure Enclave and never leaves it. Only Touch ID (or your Mac password) can open the history. It then stays open for 10 minutes by default and locks at once when the screen locks or the Mac goes to sleep. In the settings, choose every opening, 5, 10 or 15 minutes. Copies are still saved, encrypted, while it is locked.
+- **Encrypted, and opened by your finger.** Everything Abajoue stores is encrypted with a key that lives in your Mac's Secure Enclave and never leaves it. Only Touch ID (or your Mac password) can open the history. It then stays open for 10 minutes by default and locks at once when the screen locks or the Mac goes to sleep. In the settings, choose every opening, 5, 10 or 15 minutes. Copies are still saved, encrypted, while it is locked (see [Security and privacy](#security-and-privacy)).
 - **Tells you about updates.** A new version shows up as a banner in the popup, an item in the menu bar menu and a line in the settings. Nothing is downloaded or installed until you click, and the download is refused unless its signature matches the key built into the app.
 - **Sensible about mixed copies.** When a copy holds both text and an image (Excel, for example), the text wins. Files copied in Finder are ignored for now.
 - **Light and dark.** Follows macOS.
@@ -82,35 +93,59 @@ Tip: to start Abajoue at login, add it under **System Settings › General › L
 
 **Updates.** Abajoue looks for a new version one minute after it starts, then every 6 hours. It only tells you: a banner in the popup (**Installer et redémarrer**), an item in the menu bar menu (**Installer la version X**) and a **Mises à jour** section in the settings, with **Rechercher maintenant** to check at once. Nothing is downloaded or installed until you click. Then Abajoue downloads the update, checks its signature, replaces itself and restarts. The first version that can update itself has to be installed by hand from the DMG; the ones after it are offered by the app, so the DMG is only for a first install or a reinstall.
 
-## Privacy
+## Security and privacy
 
-Your history stays on your Mac. Abajoue has no analytics and no telemetry, and nothing from the history ever leaves the Mac.
+A clipboard history is sensitive by nature, so Abajoue treats it that way. It has no account, no server, no analytics and no telemetry: your history stays on your Mac, encrypted, and only you can open it.
 
-- **The only network access is for updates.** Abajoue reads `latest.json` from github.com one minute after it starts, then every 6 hours, and downloads an update only after you click. GitHub sees those requests like any download: your IP address, and a user agent that names Tauri's updater (`tauri-plugin-updater/<version>`), not Abajoue's version. Nothing you copied is part of them.
-- **Updates are signed.** Each one is signed with a key (minisign, Ed25519) made for this project, whose public half is built into the app. Abajoue refuses an archive whose signature does not match, whichever server it comes from, and one signed for another version than the one announced, so an old release cannot be passed off as a new one. This is unrelated to the code signature of the app itself, which uses a self-signed certificate (see [Releases](#releases)).
-- **Where the history lives.** In `~/Library/Application Support/com.alicanyuksel.abajoue/`: a SQLite database (`history.sqlite3`) and an `images/` folder, both encrypted (see below). Only your user account can open that folder.
-- **How long.** Each copy is deleted once you have not used it for the chosen period (1 week by default, at most), and there are never more than 200. Deleted entries are overwritten in the database, not just unlinked, and the file shrinks back.
-- **Clearing it.** **Vider l'historique…** in the settings or in the menu bar menu deletes every entry and every capture file. What is on the clipboard right now stays there.
-- **What is never stored.**
-  - Copies that password managers mark as concealed or transient.
-  - Anything copied while an ignored app is in front: its content is not even read.
-  - Any text that holds a recognized API key, token or private key: the whole copy is dropped. Each time Abajoue starts, it also removes such entries left by earlier versions.
-- **Who can look.** The history and the settings stay closed until you authenticate. The lock is enforced by the Rust side, not only by the window: while locked, nothing from the history is sent to the interface, and captures are refused.
-- **Backups.** The history folder is excluded from Time Machine, so a copy does not outlive its deletion in an old backup.
-- **Logs.** They only mention the kind of content, its size and the source app, never the content itself. For an ignored copy, they give the reason (such as `Secret(Anthropic API key)`) and the app, never the content.
+### The Touch ID lock
+
+- **Locked from the start.** At launch the history is locked. The popup shows a lock screen and asks for Touch ID as soon as it opens. When Touch ID fails or is not available, macOS offers your Mac password instead.
+- **Really locked, not just hidden.** The lock is enforced by the Rust side, not by the window: while locked, no entry and no setting is sent to the interface, and captures are refused. Unlocking *is* decrypting: the key that opens the history only comes out of the Secure Enclave after you authenticate (see [Encryption](#encryption)).
+- **You choose how long it stays open.** In the settings: every opening, 5, 10 or 15 minutes (10 by default). The delay starts when you unlock and does not stretch as you use it. With **every opening**, the history locks as soon as the popup closes.
+- **It locks again on its own** once the delay has run out, and at once when the screen locks, the Mac or its displays go to sleep, or you switch to another user. **Verrouiller l'historique** in the menu bar menu locks it right away.
+- **A late Touch ID does not reopen it.** If the history locks while a Touch ID prompt is on screen, an answer that arrives afterwards is thrown away, along with the key it unlocked.
+- **Locking erases the key.** The history key is wiped from memory (overwritten, not just released) each time the history locks, whatever the reason.
+- **Copying keeps working while locked.** New copies are encrypted with the public half of the Secure Enclave key, which can lock but not unlock: capturing needs no Touch ID, reading does.
 
 ### Encryption
 
 Copying the files gets nobody anything: no text, no image, no app name can be read from them.
 
 - **The key never leaves the chip.** Abajoue creates a P-256 key in the Secure Enclave, usable only on this Mac and only after Touch ID or your Mac password. The database holds a handle that only this Mac's Secure Enclave can use, never the key itself.
-- **Capture needs no Touch ID.** A copy made while the history is locked is encrypted to the key's public half, which can lock but not unlock.
 - **One Touch ID opens everything.** Unlocking unwraps a *history key* (AES-256) through the Secure Enclave. It stays in memory, and only there, while the history is open, and it is erased when it locks.
 - **Each entry has its own key.** The text, the source app, the image size and the PNG are sealed with AES-256-GCM under that entry's key. The entry's key is wrapped either for the Secure Enclave (captured while locked) or under the history key (captured while open, or re-wrapped at the next unlock).
 - **Little is left in clear.** Only the kind of entry, its date, an image's size on disk and a keyed hash used to spot duplicates. The hash cannot be checked without the history key.
-- **A program cannot use the key behind your back.** Without a Touch ID prompt, the Secure Enclave refuses. Another program can only *ask*, with a prompt in its own name: if Touch ID pops up when you did not open Abajoue, cancel it.
+- **No program can use the key silently.** Without a Touch ID prompt, the Secure Enclave refuses, whoever asks, Abajoue included.
 
-What this does not cover: a program running in your session can still read the clipboard as you copy, like for any clipboard manager. While the history is open, its entries are in Abajoue's memory, which macOS keeps away from other apps (hardened runtime). FileVault remains the way to protect the rest of your disk.
+### What is never stored
+
+- Copies that password managers mark as concealed or transient.
+- Anything copied while an ignored app is in front: its content is not even read. NordPass, Passwords, Keychain Access, 1Password, Bitwarden, KeePassXC, Proton Pass and Enpass are ignored out of the box, and you can edit the list in the settings.
+- Any text that holds a recognized API key, token or private key: the whole copy is dropped, not just the secret. Each time Abajoue starts, it also removes such entries left by earlier versions.
+
+### On disk
+
+- **Where the history lives.** In `~/Library/Application Support/com.alicanyuksel.abajoue/`: a SQLite database (`history.sqlite3`) and an `images/` folder, both encrypted. Only your user account can open that folder.
+- **How long.** Each copy is deleted once you have not used it for the chosen period (1 week by default, at most), and there are never more than 200.
+- **Deleted means gone.** Deleted entries are overwritten with zeros inside the database rather than just marked as free, its write-ahead log is emptied, and the file shrinks back.
+- **Clearing it.** **Vider l'historique…** in the settings or in the menu bar menu deletes every entry and every capture file. What is on the clipboard right now stays there.
+- **Backups.** The history folder is excluded from Time Machine, so a copy does not outlive its deletion in an old backup.
+- **Logs.** They only mention the kind of content, its size and the source app, never the content itself. For an ignored copy, they give the reason (such as `Secret(Anthropic API key)`) and the app, never the content.
+
+### Network and updates
+
+- **The only network access is for updates.** Abajoue reads `latest.json` from github.com one minute after it starts, then every 6 hours, and downloads an update only after you click. GitHub sees those requests like any download: your IP address, and a user agent that names Tauri's updater (`tauri-plugin-updater/<version>`), not Abajoue's version. Nothing you copied is part of them.
+- **Updates are signed.** Each one is signed with a key (minisign, Ed25519) made for this project, whose public half is built into the app. Abajoue refuses an archive whose signature does not match, whichever server it comes from, and one signed for another version than the one announced, so an old release cannot be passed off as a new one.
+- **The app is signed too.** Releases are signed with a certificate made for this project (see [Releases](#releases)). It is not an Apple Developer ID and the app is not notarized, but each release lists the certificate's SHA-1 and the SHA-256 of its files, so you can check what you install.
+
+### What it does not protect against
+
+No tool covers everything. Here is where Abajoue's protection stops:
+
+- **A program already running in your session** can read the clipboard as you copy, as with any clipboard manager. It can also ask the Secure Enclave for the key, with a Touch ID prompt in its own name: if Touch ID pops up when you did not open Abajoue, cancel it.
+- **Someone at your unlocked Mac** while the history is open can browse it until it locks. Choose **every opening** in the settings to be asked for Touch ID each time.
+- **An open history is in memory.** While it is open, its entries are in Abajoue's memory, which macOS keeps away from other apps (hardened runtime).
+- **The rest of your disk.** FileVault remains the way to protect it.
 
 ## Known limitations
 
