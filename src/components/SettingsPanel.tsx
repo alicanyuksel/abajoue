@@ -1,8 +1,10 @@
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 
+import { useNow } from "../hooks/useNow";
 import { clipboard } from "../lib/clipboard";
-import { formatBytes } from "../lib/format";
+import { formatBytes, relativeTime } from "../lib/format";
 import type { ClipEntry, IgnoredApp, LockAfter, Settings } from "../lib/types";
+import type { UpdateState } from "../lib/updates";
 import { ChoiceGroup } from "./ChoiceGroup";
 
 type Props = {
@@ -10,6 +12,10 @@ type Props = {
   confirmClear: boolean;
   /** The history: when it changes, the numbers are fetched again. */
   entries: ClipEntry[];
+  /** Which version runs and what is known about a newer one; null until Rust has answered. */
+  update: UpdateState | null;
+  onCheckUpdate: () => void;
+  onInstallUpdate: () => void;
   onClose: () => void;
   onCleared: () => void;
   onError: (message: string) => void;
@@ -35,17 +41,58 @@ function lockNote(after: LockAfter): string {
   return `Après Touch ID, l'historique reste ouvert ${parseInt(after, 10)} minutes. Il se reverrouille dès que l'écran se verrouille ou que le Mac se met en veille. ${kept}`;
 }
 
+/** What the "Mises à jour" group says about where the update stands. */
+function updateLine(state: UpdateState, now: number): string {
+  const { status } = state;
+  switch (status.state) {
+    case "disabled":
+      return "Désactivées dans une version de développement.";
+    case "idle":
+      return status.checkedAt === null
+        ? "Pas encore vérifié."
+        : `À jour · vérifié ${relativeTime(status.checkedAt, now, true)}`;
+    case "checking":
+      return "Recherche…";
+    case "available":
+      return `La version ${status.version} est disponible.`;
+    case "downloading": {
+      const percent = status.percent === null ? "" : ` ${status.percent} %`;
+      return `Téléchargement de la version ${status.version}…${percent}`;
+    }
+    case "restarting":
+      return "Installation… Abajoue redémarre.";
+    case "failed":
+      return status.message;
+  }
+}
+
+/** The version a click on "Installer" would install, when one is known. */
+function installable(state: UpdateState): string | null {
+  const { status } = state;
+  return status.state === "available" || status.state === "failed" ? status.version : null;
+}
+
 /**
  * Settings, over the history: how long copies are kept, which apps are never
- * listened to, what the history weighs, and a way to empty it (after a
- * confirmation).
+ * listened to, what the history weighs, a way to empty it (after a
+ * confirmation), and where the updates stand.
  */
-export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onError }: Props) {
+export function SettingsPanel({
+  confirmClear,
+  entries,
+  update,
+  onCheckUpdate,
+  onInstallUpdate,
+  onClose,
+  onCleared,
+  onError,
+}: Props) {
   const [settings, setSettings] = useState<Settings | null>(null);
   /** Running apps that could be ignored, for the "Ajouter une app…" list. */
   const [running, setRunning] = useState<IgnoredApp[]>([]);
   const [confirming, setConfirming] = useState(confirmClear);
   const [busy, setBusy] = useState(false);
+  const now = useNow(30_000);
   const panelRef = useRef<HTMLElement>(null);
   const pickerRef = useRef<HTMLSelectElement>(null);
   /** An add or a remove is under way: a second one waits for it. */
@@ -313,10 +360,61 @@ export function SettingsPanel({ confirmClear, entries, onClose, onCleared, onErr
         )}
       </section>
 
+      {update && (
+        <section className="sheet-group" aria-labelledby="updates-title">
+          <h3 id="updates-title">Mises à jour</h3>
+          <p
+            className={update.status.state === "failed" ? "update-line update-line-failed" : "update-line"}
+            aria-live="polite"
+          >
+            {updateLine(update, now)}
+          </p>
+          <UpdateButton state={update} onCheck={onCheckUpdate} onInstall={onInstallUpdate} />
+          <p className="sheet-note">
+            Abajoue regarde toutes les 6 heures sur GitHub si une nouvelle version existe. Rien ne
+            s'installe sans un clic, et chaque mise à jour est vérifiée par sa signature avant d'être
+            installée.
+          </p>
+        </section>
+      )}
+
       <p className="sheet-foot">
         Abajoue {settings.version}
         {settings.build && ` · build ${settings.build}`}
       </p>
     </section>
+  );
+}
+
+/** One button: install what is known, or look for something (nothing while an install runs). */
+function UpdateButton({
+  state,
+  onCheck,
+  onInstall,
+}: {
+  state: UpdateState;
+  onCheck: () => void;
+  onInstall: () => void;
+}) {
+  const { status } = state;
+  const version = installable(state);
+  if (version !== null) {
+    return (
+      <button type="button" className="btn btn-primary" onClick={onInstall}>
+        Installer la {version} et redémarrer
+      </button>
+    );
+  }
+  if (status.state === "downloading" || status.state === "restarting") return null;
+  return (
+    <button
+      type="button"
+      className="btn"
+      // Nothing to look for in a development build.
+      disabled={status.state === "checking" || status.state === "disabled"}
+      onClick={onCheck}
+    >
+      Rechercher maintenant
+    </button>
   );
 }

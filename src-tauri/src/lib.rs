@@ -12,6 +12,8 @@ mod popup;
 mod testing;
 #[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
+mod updater;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
@@ -224,6 +226,44 @@ fn hide_popup(app: AppHandle) {
     popup::dismiss(&app);
 }
 
+/// Which version runs, and what is known about a newer one. Not behind the
+/// lock like the commands above: the version is not secret, and an update
+/// only installs if its signature matches the public key built into the app.
+#[cfg(desktop)]
+#[tauri::command]
+fn update_state(app: AppHandle) -> updater::UpdateState {
+    updater::state(&app)
+}
+
+/// Looks for a newer version now. Resolves once the check is over, with the
+/// state afterwards (in a development build, right away, still disabled).
+#[cfg(desktop)]
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> updater::UpdateState {
+    updater::check_now(&app).await
+}
+
+/// Downloads and installs the version that is on offer, then restarts the
+/// app: it only returns, with a message for the user, when that failed.
+#[cfg(desktop)]
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::install(&app).await
+}
+
+/// Opens the Accessibility list in System Settings, which the webview cannot
+/// do itself: its opener permission only covers web links.
+#[tauri::command]
+fn open_accessibility_settings(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return paste::open_settings(&app);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Accessibility only exists on macOS".to_owned())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -272,6 +312,9 @@ pub fn run() {
             popup::setup(app.handle())?;
             #[cfg(desktop)]
             tray::create(app.handle())?;
+            // After the tray, whose update entry it changes.
+            #[cfg(desktop)]
+            updater::setup(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -298,7 +341,14 @@ pub fn run() {
             lock_state,
             unlock,
             lock_now,
-            reset_history
+            reset_history,
+            #[cfg(desktop)]
+            update_state,
+            #[cfg(desktop)]
+            check_for_update,
+            #[cfg(desktop)]
+            install_update,
+            open_accessibility_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

@@ -9,9 +9,11 @@ import { SearchField } from "./components/SearchField";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { TextList } from "./components/TextList";
 import { Toast, type ToastMessage } from "./components/Toast";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { useClipboardHistory } from "./hooks/useClipboardHistory";
 import { useLock } from "./hooks/useLock";
 import { useNow } from "./hooks/useNow";
+import { useUpdate } from "./hooks/useUpdate";
 import { clipboard } from "./lib/clipboard";
 import { matches, searchPattern } from "./lib/format";
 import { hidePopup, onPopupShown } from "./lib/popup";
@@ -29,6 +31,8 @@ const TOAST_MS = 1600;
 export default function App() {
   const { locked, setLocked, authenticating, error: lockError, keyLost, unlock, reset } = useLock();
   const { entries, loaded, error, fresh } = useClipboardHistory(locked);
+  // Not behind the lock: nothing in it is secret.
+  const update = useUpdate();
   const [cheek, setCheek] = useState<Cheek>("text");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -93,6 +97,12 @@ export default function App() {
     setPanelKey((key) => key + 1);
   }, []);
 
+  /** Typing goes back where it belongs once a button was clicked: the search, or the lock screen's button. */
+  const restoreFocus = useCallback(() => {
+    if (locked) document.querySelector<HTMLElement>(".lock-button")?.focus();
+    else searchRef.current?.focus();
+  }, [locked]);
+
   // Back to the history (or just unlocked): typing goes to the search again.
   useEffect(() => {
     if (!locked && panel === null) searchRef.current?.focus();
@@ -153,8 +163,11 @@ export default function App() {
         if (event.key === "Escape") {
           event.preventDefault();
           void hidePopup();
-        } else if (event.key === "Enter" && !(event.target instanceof Element && event.target.closest(".lock-confirm"))) {
-          // (Enter on a button of the "start over" question presses that button.)
+        } else if (
+          event.key === "Enter" &&
+          !(event.target instanceof Element && event.target.closest(".lock-confirm, .update-banner"))
+        ) {
+          // (Enter on a button of the "start over" question, or of the update banner, presses that button.)
           event.preventDefault();
           void unlockAndOpen();
         }
@@ -287,6 +300,14 @@ export default function App() {
         </div>
       </header>
 
+      <UpdateBanner
+        state={update.state}
+        inert={panel !== null}
+        onInstall={update.install}
+        onOpenAccessibility={update.openAccessibilitySettings}
+        onActed={restoreFocus}
+      />
+
       {locked ? (
         <LockScreen
           authenticating={authenticating}
@@ -373,6 +394,9 @@ export default function App() {
               key={panelKey}
               confirmClear={panel === "confirmClear"}
               entries={entries}
+              update={update.state}
+              onCheckUpdate={update.check}
+              onInstallUpdate={update.install}
               onClose={() => setPanel(null)}
               onCleared={onCleared}
               onError={onSettingsError}

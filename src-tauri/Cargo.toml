@@ -58,3 +58,5 @@ objc2-foundation = "0.3.2"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
+# Looks for a newer release on GitHub (see `src/updater.rs`); never installs on its own.
+tauri-plugin-updater = "2"

@@ -41,5 +41,14 @@
       "bundleVersion": "1",
       "minimumSystemVersion": "13.0"
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxODg0OUZDQUIxMEJFNzMKUldSenZoQ3IvRW1JQVl2WHB5czRUU0pMWVN3REtnaCtIOW53VlF0K09lbDgyblJiSnp2aEpEQ3cK",
+      "endpoints": [
+        "https://github.com/alicanyuksel/abajoue/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
   }
 }
