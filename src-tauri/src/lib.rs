@@ -3,6 +3,7 @@ mod backup;
 mod clipboard;
 mod crypto;
 mod enclave;
+mod icons;
 mod images;
 mod lock;
 #[cfg(target_os = "macos")]
@@ -276,6 +277,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         // The pictures of the history, decrypted in memory (see `images`).
         .register_asynchronous_uri_scheme_protocol(images::SCHEME, images::handle)
+        // The icons of the apps the history comes from, drawn by macOS and
+        // kept in memory (see `icons`).
+        .manage(icons::IconCache::default())
+        .register_asynchronous_uri_scheme_protocol(icons::SCHEME, icons::handle)
         .setup(|app| {
             // Background app, like Maccy: no Dock icon, only the menu bar icon.
             #[cfg(target_os = "macos")]
