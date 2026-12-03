@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/texts-light.png" alt="The Texts cheek in light mode: a list of copied snippets with their source app and age" width="360">
+  <img src="docs/images/texts-light.png" alt="The Texts cheek in light mode: the search field on top, the Texts and Captures tabs with their counts, then one row per copied snippet with its source app's icon, the app's name and the age, and a ⌘1 to ⌘9 shortcut at the end (↵ on the selected first row)" width="360">
   &nbsp;&nbsp;
-  <img src="docs/images/captures-dark.png" alt="The Captures cheek in dark mode: a list of screenshots with thumbnails, size and age" width="360">
+  <img src="docs/images/captures-dark.png" alt="The Captures cheek in dark mode: one row per screenshot, with a thumbnail, the source app, the size in pixels and on disk and the age, the first row selected" width="360">
 </p>
 
 <p align="center"><sub>Screenshots use demo data. The interface is in French for now.</sub></p>
@@ -36,26 +36,27 @@ How each of these works, and what they do not cover: [Security and privacy](#sec
 
 - **Lives in the menu bar.** No Dock icon, no window in your way. Click the hamster icon to open the popup, right-click it for a small menu: open Abajoue, settings, clear the history, lock the history, quit (the labels are in French).
 - **Catches every copy.** It polls the pasteboard's `changeCount` every 500 ms, like Maccy, and reads the content only when the counter moves.
-- **Two cheeks.** *Texts* on one side, *Captures* (screenshots and copied images) on the other. Images are stored as PNG; TIFF is converted.
+- **Two cheeks.** *Texts* on one side, *Captures* (screenshots and copied images) on the other, as two tabs that each show how many entries they hold. Images are stored as PNG; TIFF is converted.
 - **Opens where you are.** `⇧⌘C` opens the popup at the mouse cursor, on the screen the cursor is on, even over full-screen apps. Click anywhere else and it closes.
 - **Pastes straight back.** `↵` puts the entry on the clipboard and pastes it into the app you came from with a simulated `⌘V` (needs the Accessibility permission, see [Install](#install)).
-- **Fast search.** Case-insensitive and Unicode-aware (accents and emoji included), with the matches highlighted. It looks at the text and the source app; for captures, at the app and the size.
+- **Fast search.** The search field is on top and has the focus as soon as the popup opens, so you just type. It is case-insensitive and Unicode-aware (accents and emoji included), with the matches highlighted. It looks at the text and the source app; for captures, at the app and the size.
+- **Shows where each copy came from.** A text row has the icon of its source app, then the app's name and the age of the copy (and the number of lines when it has several); a capture row has a thumbnail instead. The icons are drawn by macOS on your Mac, from the app's identifier, and kept in memory only: nothing about them is ever written to disk. An app that is not installed on the Mac gets a small tile with its initial.
 - **No duplicates.** Copy the same thing again and it moves back on top instead of piling up. The history keeps the latest 200 entries (texts and captures together).
 - **Survives restarts.** The history is saved on your Mac (SQLite), so quitting Abajoue or restarting the Mac loses nothing.
-- **Cleans up after itself.** A copy you have not used for a week disappears on its own, even if Abajoue never quits. In the settings (<kbd>⌘</kbd><kbd>,</kbd> or the sliders icon), choose 1 day, 3 days or 1 week, see how much space the history takes, and clear it in one go (after a confirmation).
+- **Cleans up after itself.** A copy you have not used for a week disappears on its own, even if Abajoue never quits. In the settings (<kbd>⌘</kbd><kbd>,</kbd> or the sliders icon), pick 1 day, 3 days or 1 week from a drop-down menu, see how much space the history takes, and clear it in one go (after a confirmation).
 - **Keeps secrets out.** Nothing is stored from a copy that:
   - is marked concealed, transient or auto-generated (the [nspasteboard.org](http://nspasteboard.org) convention, plus the older markers Maccy also honors);
   - comes from an ignored app: NordPass, Passwords, Keychain Access, 1Password, Bitwarden, KeePassXC, Proton Pass and Enpass out of the box, and you can add or remove apps in the settings;
   - holds an API key, a token or a private key anywhere in its text: Anthropic, OpenAI, Google/Gemini, GitHub, GitLab, AWS, Stripe, Slack, Hugging Face, Groq, xAI, npm, SendGrid, PEM and OpenSSH private keys, JWTs, and URLs with a password in them.
 - **Encrypted, and opened by your finger.** Everything Abajoue stores is encrypted with a key that lives in your Mac's Secure Enclave and never leaves it. Only Touch ID (or your Mac password) can open the history. It then stays open for 10 minutes by default and locks at once when the screen locks or the Mac goes to sleep. In the settings, choose every opening, 5, 10 or 15 minutes. Copies are still saved, encrypted, while it is locked (see [Security and privacy](#security-and-privacy)).
-- **Tells you about updates.** A new version shows up as a banner in the popup, an item in the menu bar menu and a line in the settings. Nothing is downloaded or installed until you click, and the download is refused unless its signature matches the key built into the app.
+- **Tells you about updates.** A new version shows up as a one-line banner under the popup's header, an item in the menu bar menu and a line in the settings. Nothing is downloaded or installed until you click, and the download is refused unless its signature matches the key built into the app.
 - **Sensible about mixed copies.** When a copy holds both text and an image (Excel, for example), the text wins. Files copied in Finder are ignored for now.
-- **Light and dark.** Follows macOS.
+- **Light and dark.** Follows macOS, and uses the system font.
 
 <p align="center">
-  <img src="docs/images/search-light.png" alt="Searching for &quot;tauri&quot;: two matching entries, with the matches highlighted" width="360">
+  <img src="docs/images/search-light.png" alt="Searching for &quot;tauri&quot;: the list is titled Résultats and holds the two matching entries, with the matches highlighted and the first one selected" width="360">
   &nbsp;&nbsp;
-  <img src="docs/images/settings-light.png" alt="The settings: keep copies for 1 day, 3 days or 1 week, the number of texts and captures, the space used on disk, and a button to clear the history" width="360">
+  <img src="docs/images/settings-light.png" alt="The settings sheet: drop-down menus for how long copies are kept (1 week) and when Touch ID is asked again (10 min), the ignored apps as removable chips with a menu to add a running app, the local storage (8 texts, 4 captures, 4,2 Mo) and the update check" width="360">
 </p>
 
 ## Keyboard shortcuts
@@ -71,6 +72,8 @@ How each of these works, and what they do not cover: [Security and privacy](#sec
 | `⌘1` to `⌘9` | Paste the 1st to 9th entry of the current cheek (add `⌥` to copy only) |
 | `⌘,` | Open or close the settings |
 | `esc` | Clear the search; press again to close |
+
+The popup's footer reminds you of `↑` `↓`, `↵` and `⌥↵`; the arrows that switch tabs appear as tooltips on the tabs. At the end of each row, the selected entry shows `↵` and the first nine show their `⌘1` to `⌘9` shortcut.
 
 With the mouse, a click pastes and `⌥`-click copies only. Picking an entry also moves it back on top of the history.
 
@@ -99,7 +102,11 @@ A clipboard history is sensitive by nature, so Abajoue treats it that way. It ha
 
 ### The Touch ID lock
 
-- **Locked from the start.** At launch the history is locked. The popup shows a lock screen and asks for Touch ID as soon as it opens. When Touch ID fails or is not available, macOS offers your Mac password instead.
+<p align="center">
+  <img src="docs/images/lock-light.png" alt="The lock screen: a padlock, the title Historique verrouillé, a Déverrouiller button and the hints ↵ to unlock and esc to close; no entry, count or search field is shown" width="360">
+</p>
+
+- **Locked from the start.** At launch the history is locked. The popup shows a lock screen, a padlock with a **Déverrouiller** button, and asks for Touch ID as soon as it opens. When Touch ID fails or is not available, macOS offers your Mac password instead.
 - **Really locked, not just hidden.** The lock is enforced by the Rust side, not by the window: while locked, no entry and no setting is sent to the interface, and captures are refused. Unlocking *is* decrypting: the key that opens the history only comes out of the Secure Enclave after you authenticate (see [Encryption](#encryption)).
 - **You choose how long it stays open.** In the settings: every opening, 5, 10 or 15 minutes (10 by default). The delay starts when you unlock and does not stretch as you use it. With **every opening**, the history locks as soon as the popup closes.
 - **It locks again on its own** once the delay has run out, and at once when the screen locks, the Mac or its displays go to sleep, or you switch to another user. **Verrouiller l'historique** in the menu bar menu locks it right away.
@@ -128,7 +135,7 @@ Copying the files gets nobody anything: no text, no image, no app name can be re
 - **Where the history lives.** In `~/Library/Application Support/com.alicanyuksel.abajoue/`: a SQLite database (`history.sqlite3`) and an `images/` folder, both encrypted. Only your user account can open that folder.
 - **How long.** Each copy is deleted once you have not used it for the chosen period (1 week by default, at most), and there are never more than 200.
 - **Deleted means gone.** Deleted entries are overwritten with zeros inside the database rather than just marked as free, its write-ahead log is emptied, and the file shrinks back.
-- **Clearing it.** **Vider l'historique…** in the settings or in the menu bar menu deletes every entry and every capture file. What is on the clipboard right now stays there.
+- **Clearing it.** **Vider…** in the settings (the **Historique** row) or **Vider l'historique…** in the menu bar menu deletes every entry and every capture file. What is on the clipboard right now stays there.
 - **Backups.** The history folder is excluded from Time Machine, so a copy does not outlive its deletion in an old backup.
 - **Logs.** They only mention the kind of content, its size and the source app, never the content itself. For an ignored copy, they give the reason (such as `Secret(Anthropic API key)`) and the app, never the content.
 
@@ -270,7 +277,7 @@ scripts/make-signing-cert.sh makes the self-signed signing certificate and store
 
 ## Credits
 
-Abajoue is inspired by [Maccy](https://github.com/p0deje/Maccy) (MIT), the excellent open-source clipboard manager: the pasteboard polling, the popup at the cursor and the password-manager convention are all nods to it. Abajoue itself is written from scratch. Typefaces: Bricolage Grotesque, Young Serif and IBM Plex Mono, bundled through [Fontsource](https://fontsource.org).
+Abajoue is inspired by [Maccy](https://github.com/p0deje/Maccy) (MIT), the excellent open-source clipboard manager: the pasteboard polling, the popup at the cursor and the password-manager convention are all nods to it. Abajoue itself is written from scratch.
 
 ## License
 
