@@ -243,6 +243,7 @@ src-tauri/src/
   crypto.rs             ECIES, AES-256-GCM, HKDF and the keyed hash: what is encrypted with which key
   enclave.rs            the Secure Enclave behind a trait (the real chip, or a software key for tests)
   images.rs             abajoue-image:// scheme: decrypts captures in memory, refuses while locked
+  icons.rs              abajoue-icon:// scheme: the icon of an app by bundle id, drawn by macOS, kept in memory only, refuses while locked
   backup.rs             keeps the history folder out of Time Machine
   popup.rs              ⇧⌘C shortcut, popup placement at the cursor, floating-window behavior
   paste.rs              Accessibility check, refocus the previous app, simulated ⌘V

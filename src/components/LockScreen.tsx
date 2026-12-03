@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 
-import { HamsterMark } from "./HamsterMark";
-
 type Props = {
   /** The system prompt is up. */
   authenticating: boolean;
@@ -39,9 +37,9 @@ export function LockScreen({ authenticating, error, keyLost, onUnlock, onReset }
 
   return (
     <main className="lock" aria-labelledby="lock-title">
-      <HamsterMark size={76} className="empty-mark" />
+      <LockIcon />
       <h2 id="lock-title">Historique verrouillé</h2>
-      <p>Les copies continuent d'être gardées, chiffrées. Il faut Touch ID pour les revoir.</p>
+      <p className="lock-text">Utilisez Touch ID pour accéder à vos copies.</p>
       <button
         type="button"
         className="btn btn-primary lock-button"
@@ -49,8 +47,7 @@ export function LockScreen({ authenticating, error, keyLost, onUnlock, onReset }
         aria-busy={authenticating}
         onClick={onUnlock}
       >
-        <FingerprintIcon />
-        {authenticating ? "Vérification…" : "Déverrouiller avec Touch ID"}
+        {authenticating ? "Vérification…" : "Déverrouiller"}
       </button>
       {error && (
         <p className="lock-error" role="alert">
@@ -70,16 +67,20 @@ export function LockScreen({ authenticating, error, keyLost, onUnlock, onReset }
                 créée. Ça ne peut pas se défaire.
               </p>
               <div className="confirm-actions">
-                <button type="button" className="btn" onClick={() => setConfirming(false)}>
+                <button type="button" className="btn btn-small" onClick={() => setConfirming(false)}>
                   Annuler
                 </button>
-                <button type="button" className="btn btn-danger" onClick={onReset}>
+                <button type="button" className="btn btn-small btn-danger" onClick={onReset}>
                   Repartir de zéro
                 </button>
               </div>
             </div>
           ) : (
-            <button type="button" className="btn btn-quiet-danger lock-reset" onClick={() => setConfirming(true)}>
+            <button
+              type="button"
+              className="btn btn-small btn-quiet-danger lock-reset"
+              onClick={() => setConfirming(true)}
+            >
               Repartir de zéro…
             </button>
           )}
@@ -97,25 +98,22 @@ export function LockScreen({ authenticating, error, keyLost, onUnlock, onReset }
   );
 }
 
-function FingerprintIcon() {
+/** A padlock, drawn with the text colour: it says "locked" and nothing about what is inside. */
+function LockIcon() {
   return (
     <svg
       className="lock-icon"
-      width="18"
-      height="18"
-      viewBox="0 0 20 20"
+      width="32"
+      height="32"
+      viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
       strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
       aria-hidden="true"
     >
-      <path d="M3.6 8.2A7.2 7.2 0 0 1 10 3a7.2 7.2 0 0 1 6.4 5.2" />
-      <path d="M5.4 16.2c.5-1.4.8-3.2.8-5.2a3.8 3.8 0 0 1 7.6 0c0 2.4-.2 4.3-.7 5.9" />
-      <path d="M10 8.9V11c0 2.4-.3 4.6-1 6.2" />
-      <path d="M16.2 11c0 2-.1 3.4-.4 4.8" />
-      <path d="M3.4 11.2c0 1.2 0 2.3-.2 3.3" />
+      <rect x="5" y="10" width="14" height="11" rx="3" />
+      <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+      <circle cx="12" cy="15" r="1" />
     </svg>
   );
 }

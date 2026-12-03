@@ -1,11 +1,12 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 
-import "@fontsource/young-serif/400.css";
-import "@fontsource-variable/bricolage-grotesque";
-import "@fontsource/ibm-plex-mono/400.css";
-import "@fontsource/ibm-plex-mono/500.css";
-import "./styles.css";
+import "./styles/theme.css";
+import "./styles/base.css";
+import "./styles/history.css";
+import "./styles/lock.css";
+import "./styles/settings.css";
+import "./styles/update.css";
 
 import App from "./App";
 

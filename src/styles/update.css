@@ -1,0 +1,167 @@
+/* ---------- Update banner ---------- */
+
+/* Right under the header, on the lock screen as well as over the history: a
+   quiet strip, text on the left, the action and the close button on the right.
+   The bottom margin keeps the search field (or the padlock) off its edge. */
+.update-banner {
+  flex: 0 0 auto;
+  margin-bottom: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 13px;
+  border-bottom: 1px solid var(--line);
+  background: var(--field);
+  font-size: 12px;
+  line-height: 1.4;
+  animation: update-fade 160ms ease-out both;
+}
+
+@keyframes update-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* An install that did not work: tinted like the confirmation of a deletion. */
+.update-banner-failed {
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg));
+}
+
+.update-banner-failed .update-text {
+  color: var(--danger);
+}
+
+.update-text {
+  grid-column: 1;
+  margin: 0;
+}
+
+.update-text strong {
+  font-weight: var(--weight-semibold);
+}
+
+.update-text kbd {
+  margin: 0 1px;
+}
+
+/* "Nouveautés": a link in the sentence, so the line keeps room for the button. */
+.update-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.update-link:hover {
+  text-decoration-thickness: 2px;
+}
+
+.update-actions {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.update-dismiss {
+  grid-column: 3;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  transition: background-color 120ms ease;
+}
+
+.update-dismiss:hover {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  color: var(--fg);
+}
+
+/* A text too long to share its line with the button (the Accessibility
+   reminder): the button goes below it, the close button stays up. */
+.update-banner-stacked .update-actions {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-content: flex-start;
+}
+
+.update-banner-stacked .update-dismiss {
+  grid-row: 1;
+  align-self: start;
+}
+
+.update-percent {
+  grid-column: 2 / -1;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The track is ink at low opacity: --line is too close to --field to be seen. */
+.update-progress {
+  grid-column: 1 / -1;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 14%, transparent);
+}
+
+.update-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 200ms ease;
+}
+
+/* The size is unknown: a bar that keeps moving, so it does not look stuck. */
+.update-progress-unknown > span {
+  width: 35%;
+  animation: update-slide 1.3s ease-in-out infinite;
+}
+
+@keyframes update-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+
+/* Keyboard focus: an outline, never colour alone. */
+:is(.update-link, .update-dismiss):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-banner {
+    animation: none;
+  }
+
+  .update-progress > span {
+    transition: none;
+  }
+
+  /* No sliding: a half-filled bar says "under way" without moving. */
+  .update-progress-unknown > span {
+    width: 50%;
+    animation: none;
+  }
+}

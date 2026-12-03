@@ -1,0 +1,59 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+/* Flat on purpose: no texture, no glow. The window is the system's. */
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font: var(--weight-normal) var(--font-body) / 1.4 var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 17px;
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--muted);
+  font: var(--weight-normal) var(--font-key) / 13px var(--font-ui);
+  text-align: center;
+  white-space: nowrap;
+}
+
+mark {
+  border-radius: 2px;
+  background: var(--highlight);
+  color: inherit;
+}
+
+/* Motion is only ever a nicety: none of it when the system asks for less. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

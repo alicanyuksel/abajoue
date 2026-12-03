@@ -14,6 +14,25 @@ export function relativeTime(ms: number, now: number, short = false): string {
   return shortDate.format(ms);
 }
 
+/**
+ * The age as the rows show it, without "il y a": "3 min", "2 h", "hier",
+ * "4 j", then the date. Floors (a text copied 3 min 50 s ago is "3 min").
+ */
+export function shortAge(ms: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - ms) / 1000));
+  if (seconds < 45) return "à l'instant";
+  if (seconds < 3600) return `${Math.max(1, Math.floor(seconds / 60))} min`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)} h`;
+  if (seconds < 2 * 86_400) return "hier";
+  if (seconds < 7 * 86_400) return `${Math.floor(seconds / 86_400)} j`;
+  return shortDate.format(ms);
+}
+
+/** "12 éléments", "1 élément" (and "0 élément": French counts 0 as singular). */
+export function itemCount(count: number): string {
+  return `${count} ${count > 1 ? "éléments" : "élément"}`;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} o`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
@@ -39,6 +58,43 @@ export function looksLikeCode(text: string): boolean {
   const indented = lines.filter((line) => /^( {2,}|\t)/.test(line)).length;
   const symbols = (t.match(/[{};=<>()]/g) ?? []).length;
   return lines.length > 1 && (indented > 0 || symbols / t.length > 0.04);
+}
+
+/** Terminals and editors, by bundle id prefix: what they copy is code or commands. */
+const CODE_APPS = [
+  "com.apple.Terminal",
+  "com.apple.dt.Xcode",
+  "com.googlecode.iterm2",
+  "dev.warp.",
+  "com.mitchellh.ghostty",
+  "net.kovidgoyal.kitty",
+  "org.alacritty",
+  "com.github.wez.wezterm",
+  "com.microsoft.VSCode",
+  "com.vscodium",
+  // Cursor ships under a generated ToDesktop id.
+  "com.todesktop.230313mzl4w4u92",
+  "dev.zed.",
+  "com.sublimetext.",
+  "com.jetbrains.",
+  "com.panic.Nova",
+  "com.macromates.TextMate",
+];
+
+/** A line of shell, or a command someone is about to paste in one. */
+const COMMAND = /^(git|pnpm|npm|npx|yarn|cargo|cd|ls|curl|brew|sudo|docker|ssh|make|python3?|node) /;
+
+/**
+ * Whether a row shows its text in the monospace font: copied from a terminal
+ * or an editor, or looking like a command, JSON, markup or code. A guess, so
+ * it only ever changes the font.
+ */
+export function usesMonospace(text: string, bundleId: string | null): boolean {
+  if (bundleId && CODE_APPS.some((prefix) => bundleId.startsWith(prefix))) return true;
+  const t = text.trim();
+  if (/^[{[<]/.test(t) || /^\$(?!\d)/.test(t) || COMMAND.test(t)) return true;
+  if (/=>|->|;\n/.test(t)) return true;
+  return looksLikeCode(t);
 }
 
 /**
@@ -67,6 +123,19 @@ export function excerpt(text: string, pattern: RegExp | null, max = 360): string
   const space = text.lastIndexOf(" ", index - 40);
   const start = space > 0 ? space + 1 : index - 40;
   return `…${clip(text, start, max)}`;
+}
+
+/**
+ * What a row shows of a text: a single line (whitespace collapsed), starting
+ * a few characters before the first match of the search when it lies further
+ * than the row is wide, so the mark is not hidden behind the ellipsis.
+ */
+export function previewLine(text: string, pattern: RegExp | null, max = 160): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const index = pattern ? flat.search(pattern) : -1;
+  // A row fits some 40 characters.
+  if (index < 28) return clip(flat, 0, max);
+  return `…${clip(flat, index - 12, max)}`;
 }
 
 const graphemes = new Intl.Segmenter("fr", { granularity: "grapheme" });

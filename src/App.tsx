@@ -15,7 +15,7 @@ import { useLock } from "./hooks/useLock";
 import { useNow } from "./hooks/useNow";
 import { useUpdate } from "./hooks/useUpdate";
 import { clipboard } from "./lib/clipboard";
-import { matches, searchPattern } from "./lib/format";
+import { itemCount, matches, searchPattern } from "./lib/format";
 import { hidePopup, onPopupShown } from "./lib/popup";
 import {
   type Cheek,
@@ -274,30 +274,26 @@ export default function App() {
   return (
     <div className="app">
       <header className="titlebar" data-tauri-drag-region>
-        <div className="wordmark">
-          <HamsterMark puffKey={fresh ? `${fresh.id}:${fresh.capturedAt}` : undefined} />
-          <h1>abajoue</h1>
-        </div>
-        <div className="titlebar-end">
-          {/* No count while locked: it would tell how much is in there. */}
-          <span className="stock">{locked ? "verrouillé" : `${entries.length} en réserve`}</span>
-          {!locked && (
-            <button
-              type="button"
-              className="tool"
-              title="Réglages (⌘,)"
-              aria-label="Réglages"
-              aria-expanded={panel !== null}
-              onClick={() => openPanel(panel ? null : "settings")}
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-                <path d="M2 4.5h12M2 11.5h12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-                <circle cx="5.5" cy="4.5" r="2.1" fill="currentColor" />
-                <circle cx="10.5" cy="11.5" r="2.1" fill="currentColor" />
-              </svg>
-            </button>
-          )}
-        </div>
+        <HamsterMark size={26} puffKey={fresh ? `${fresh.id}:${fresh.capturedAt}` : undefined} />
+        <h1>abajoue</h1>
+        {/* Nothing while locked: a count would tell how much is in there. */}
+        {!locked && <span className="count">{itemCount(entries.length)}</span>}
+        {!locked && (
+          <button
+            type="button"
+            className="tool"
+            title="Réglages (⌘,)"
+            aria-label="Réglages"
+            aria-expanded={panel !== null}
+            onClick={() => openPanel(panel ? null : "settings")}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+              <path d="M4 7h16M4 17h16" />
+              <circle cx="9" cy="7" r="2.5" />
+              <circle cx="15" cy="17" r="2.5" />
+            </svg>
+          </button>
+        )}
       </header>
 
       <UpdateBanner
@@ -317,95 +313,96 @@ export default function App() {
           onReset={() => void reset()}
         />
       ) : (
-        <>
-          {/* Out of reach (focus, clicks, screen readers) while the sheet covers it. */}
-          <div className="history" inert={panel !== null}>
-            <CheekTabs
-              value={cheek}
-              counts={{ text: texts.length, image: images.length }}
-              onChange={(next) => {
-                setCheek(next);
-                searchRef.current?.focus();
-              }}
-            />
+        // Out of reach (focus, clicks, screen readers) while the sheet covers it.
+        <div className="history" inert={panel !== null}>
+          <SearchField
+            value={query}
+            activeId={current ? `entry-${current.id}` : undefined}
+            inputRef={searchRef}
+            onChange={setQuery}
+          />
 
-            <SearchField
-              value={query}
-              cheek={cheek}
-              activeId={current ? `entry-${current.id}` : undefined}
-              inputRef={searchRef}
-              onChange={setQuery}
-            />
+          <CheekTabs
+            value={cheek}
+            counts={{ text: texts.length, image: images.length }}
+            onChange={(next) => {
+              setCheek(next);
+              searchRef.current?.focus();
+            }}
+          />
 
-            <main className="pouch" ref={pouchRef}>
-              {error ? (
-                <div className="empty" id="pouch">
-                  <h2>Oups.</h2>
-                  <p>L'historique n'a pas pu être chargé : {error}</p>
+          <main className="pouch" ref={pouchRef}>
+            {error ? (
+              <div className="empty" id="pouch">
+                <h2>Oups.</h2>
+                <p>L'historique n'a pas pu être chargé : {error}</p>
+              </div>
+            ) : !loaded ? null : visible.length === 0 ? (
+              <EmptyState cheek={cheek} query={query} />
+            ) : (
+              <>
+                {/* Only a visual caption: the listbox is named by its tab. */}
+                <div className="list-label" aria-hidden="true">
+                  {query ? "Résultats" : "Récents"}
                 </div>
-              ) : !loaded ? null : visible.length === 0 ? (
-                <EmptyState cheek={cheek} query={query} />
-              ) : cheek === "text" ? (
-                <TextList
-                  entries={visibleTexts}
-                  pattern={pattern}
-                  selected={selectedIndex}
-                  fresh={fresh}
-                  now={now}
-                  onHover={setSelected}
-                  onPick={pick}
-                />
-              ) : (
-                <ImageList
-                  entries={visibleImages}
-                  selected={selectedIndex}
-                  fresh={fresh}
-                  now={now}
-                  onHover={setSelected}
-                  onPick={pick}
-                />
-              )}
-            </main>
-
-            <footer className="hints">
-              <span>
-                <kbd>↑</kbd>
-                <kbd>↓</kbd> choisir
-              </span>
-              <span>
-                <kbd>↵</kbd> coller
-              </span>
-              <span>
-                <kbd>⌥</kbd>
-                <kbd>↵</kbd> copier
-              </span>
-              <span>
-                <kbd>←</kbd>
-                <kbd>→</kbd> joue
-              </span>
-              <span>
-                <kbd>esc</kbd> fermer
-              </span>
-            </footer>
-          </div>
-
-          {panel && (
-            <SettingsPanel
-              key={panelKey}
-              confirmClear={panel === "confirmClear"}
-              entries={entries}
-              update={update.state}
-              onCheckUpdate={update.check}
-              onInstallUpdate={update.install}
-              onClose={() => setPanel(null)}
-              onCleared={onCleared}
-              onError={onSettingsError}
-            />
-          )}
-        </>
+                {cheek === "text" ? (
+                  <TextList
+                    entries={visibleTexts}
+                    pattern={pattern}
+                    selected={selectedIndex}
+                    fresh={fresh}
+                    now={now}
+                    onHover={setSelected}
+                    onPick={pick}
+                  />
+                ) : (
+                  <ImageList
+                    entries={visibleImages}
+                    pattern={pattern}
+                    selected={selectedIndex}
+                    fresh={fresh}
+                    now={now}
+                    onHover={setSelected}
+                    onPick={pick}
+                  />
+                )}
+              </>
+            )}
+          </main>
+        </div>
       )}
 
+      {/* Always mounted (a live region must exist before its text does), and out of the inert parts: the sheet's errors are announced here. */}
       <Toast toast={toast} />
+
+      {!locked && (
+        <footer className="hints" inert={panel !== null}>
+          <span>
+            <kbd>↑</kbd> <kbd>↓</kbd> Naviguer
+          </span>
+          <span>
+            <kbd>↵</kbd> Coller
+          </span>
+          <span>
+            <kbd>⌥ ↵</kbd> Copier
+          </span>
+        </footer>
+      )}
+
+      {/* Over the history and the footer: it starts under the header. */}
+      {!locked && panel && (
+        <SettingsPanel
+          key={panelKey}
+          confirmClear={panel === "confirmClear"}
+          entries={entries}
+          update={update.state}
+          onCheckUpdate={update.check}
+          onInstallUpdate={update.install}
+          onClose={() => setPanel(null)}
+          onCleared={onCleared}
+          onError={onSettingsError}
+        />
+      )}
     </div>
   );
 }
