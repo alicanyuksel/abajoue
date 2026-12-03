@@ -1,0 +1,364 @@
+/* ---------- Buttons ---------- */
+
+/* Shared by the settings, the lock screen and the update banner. Secondary
+   by default; the variants below change one thing each. Keep the variants
+   after .btn: they have the same specificity. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+  color: var(--fg);
+  font: var(--weight-medium) 13px/1.25 var(--font-ui);
+  text-align: center;
+  appearance: none;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+/* --field and --hover are almost the same ivory: mix in some ink instead. */
+.btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fg) 6%, var(--field));
+}
+
+.btn:active:not(:disabled) {
+  background: color-mix(in srgb, var(--fg) 11%, var(--field));
+}
+
+.btn:disabled {
+  opacity: 0.5;
+}
+
+.btn-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: var(--weight-semibold);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--fg));
+}
+
+.btn-primary:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 78%, var(--fg));
+}
+
+/* Danger as text: the border takes the colour on hover, the background stays
+   put (danger text on a darker --field would fall under 4.5:1). */
+.btn-quiet-danger {
+  color: var(--danger);
+}
+
+.btn-quiet-danger:hover:not(:disabled),
+.btn-quiet-danger:active:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--field);
+}
+
+/* The final "yes, delete". */
+.btn-danger {
+  border-color: transparent;
+  background: var(--danger);
+  color: var(--danger-ink);
+  font-weight: var(--weight-semibold);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, var(--fg));
+}
+
+.btn-danger:active:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 78%, var(--fg));
+}
+
+/* In the update banner and in the confirmations. */
+.btn-small {
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+/* ---------- Confirmation ---------- */
+
+/* "Delete everything?", in the settings and on the lock screen. */
+.confirm {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg));
+  animation: sheet-fade 160ms ease-out both;
+}
+
+.confirm p {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.confirm strong {
+  color: var(--danger);
+  font-weight: var(--weight-semibold);
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* ---------- Settings sheet ---------- */
+
+/* Drops over everything below the header; the history is inert behind it. */
+.sheet {
+  position: absolute;
+  top: var(--header-height);
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-2);
+  background: var(--bg);
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--fg) 25%, transparent) transparent;
+  animation: sheet-fade 140ms ease-out both;
+}
+
+/* The sheet scrolls when its rows do not fit the popup: they keep their
+   height instead of squeezing into it. */
+.sheet > * {
+  flex-shrink: 0;
+}
+
+@keyframes sheet-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Title and way back. The 10 / 8 / 12 margins are the mock-up's: the title
+   lines up with the labels of the rows (8 of sheet + 8 of row). */
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 10px 8px 12px;
+}
+
+.sheet-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: var(--weight-semibold);
+  line-height: 1.3;
+}
+
+.sheet-close {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px 3px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font: var(--weight-medium) 11px/1.3 var(--font-ui);
+}
+
+.sheet-close:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+/* One row per preference: label and note on the left, the control on the right. */
+.setting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.setting:last-child {
+  border-bottom: 0;
+}
+
+.setting-text {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.setting-label {
+  display: block;
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.setting-note {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.setting-note-failed {
+  color: var(--danger);
+}
+
+.setting-value {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+/* Under the label and the control, on the whole width of the row. */
+.setting > .setting-extra,
+.setting > .confirm {
+  flex: 0 0 100%;
+}
+
+/* Several blocks in a row (tags, then a note). */
+div.setting-extra {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setting-extra .setting-note,
+.setting-note.setting-extra {
+  margin: 0;
+}
+
+/* Controls of a row: the same compact look for lists and buttons. */
+.setting-control {
+  flex: 0 1 155px;
+  min-width: 0;
+  max-width: 155px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  font: var(--weight-medium) 11px/1.3 var(--font-ui);
+}
+
+select.setting-control {
+  min-width: 120px;
+  border: 1px solid var(--line);
+  /* Own arrow (two triangles making a chevron) so the list looks the same in
+     the system WebView and in a browser, and follows the theme. */
+  padding-right: 22px;
+  background-color: var(--field);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position:
+    calc(100% - 12px) 50%,
+    calc(100% - 7px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  appearance: none;
+  transition: border-color 120ms ease;
+}
+
+select.setting-control:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--fg) 30%, var(--line));
+}
+
+select.setting-control:disabled {
+  opacity: 0.5;
+}
+
+/* Ignored apps: one small tag each, with its own remove button. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 1px 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--field);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  line-height: 1.3;
+}
+
+.chip span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-remove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  transition: background-color 120ms ease;
+}
+
+.chip-remove:hover {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  color: var(--fg);
+}
+
+/* Version, at the very bottom (the end of the sheet when it is short). */
+.sheet-foot {
+  margin: auto 0 0;
+  padding: 14px 8px 6px;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+/* Keyboard focus: an outline, never colour alone. */
+:is(.btn, .setting-control, .sheet-close, .chip-remove):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sheet,
+  .confirm {
+    animation: none;
+  }
+
+  .btn,
+  .chip-remove,
+  select.setting-control {
+    transition: none;
+  }
+}

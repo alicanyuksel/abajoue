@@ -92,6 +92,14 @@ export interface ClipboardApi {
    * memory, for as long as the history is unlocked (`abajoue-image://`).
    */
   imageSrc(entry: ImageEntry): string;
+  /**
+   * Where the webview loads the icon of an app from, by bundle id: macOS draws
+   * it in Rust, in memory (`abajoue-icon://`), and answers with an error when
+   * the app is not installed or the history is locked. `null` when there is no
+   * way to get one (the browser demo): the interface keeps its tile with the
+   * app's initial, as it does on that error.
+   */
+  iconSrc(bundleId: string): string | null;
   /** Entries went away (expired, or the history was cleared): reload it. */
   onChanged(handler: () => void): Promise<() => void>;
   getSettings(): Promise<Settings>;

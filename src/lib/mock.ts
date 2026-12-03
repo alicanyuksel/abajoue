@@ -242,6 +242,8 @@ export const mockClipboard: ClipboardApi = {
     emit(touched);
   },
   imageSrc: (entry) => pictures.get(entry.id) ?? "",
+  // No app icons in a browser: the rows keep their tiles with the initial.
+  iconSrc: () => null,
   async onChanged(handler) {
     changeListeners.add(handler);
     return () => {

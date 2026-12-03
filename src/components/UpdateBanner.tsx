@@ -73,9 +73,10 @@ export function UpdateBanner({ state, inert, onInstall, onOpenAccessibility, onA
     </button>
   );
 
-  const banner = (children: ReactNode, tone?: "failed") => (
+  /** "stacked": a text too long to share its line with the button, which goes below it. */
+  const banner = (children: ReactNode, modifier?: "failed" | "stacked") => (
     <section
-      className={tone ? `update-banner update-banner-${tone}` : "update-banner"}
+      className={modifier ? `update-banner update-banner-${modifier}` : "update-banner"}
       aria-label="Mise à jour"
       role="status"
       inert={inert}
@@ -90,15 +91,13 @@ export function UpdateBanner({ state, inert, onInstall, onOpenAccessibility, onA
       return banner(
         <>
           <p className="update-text">
-            <strong>Abajoue {status.version}</strong> est disponible.
-          </p>
-          {closeButton(key)}
-          <div className="update-actions">
-            <button type="button" className="btn btn-small" onClick={acted(() => openNotes(status.notesUrl))}>
+            <strong>Abajoue {status.version}</strong> est disponible.{" "}
+            <button type="button" className="update-link" onClick={acted(() => openNotes(status.notesUrl))}>
               Nouveautés
             </button>
-            {install("Installer et redémarrer")}
-          </div>
+          </p>
+          <div className="update-actions">{install("Installer et redémarrer")}</div>
+          {closeButton(key)}
         </>,
       );
     }
@@ -138,8 +137,8 @@ export function UpdateBanner({ state, inert, onInstall, onOpenAccessibility, onA
       return banner(
         <>
           <p className="update-text">La mise à jour vers {status.version} a échoué.</p>
-          {closeButton(key)}
           <div className="update-actions">{install("Réessayer")}</div>
+          {closeButton(key)}
         </>,
         "failed",
       );
@@ -153,13 +152,14 @@ export function UpdateBanner({ state, inert, onInstall, onOpenAccessibility, onA
           Abajoue est passé à la version {state.current}. Pour que <kbd>↵</kbd> colle de nouveau,
           retirer Abajoue de la liste Accessibilité puis l'y remettre.
         </p>
-        {closeButton("reauthorize")}
         <div className="update-actions">
           <button type="button" className="btn btn-small btn-primary" onClick={acted(onOpenAccessibility)}>
             Ouvrir Accessibilité
           </button>
         </div>
+        {closeButton("reauthorize")}
       </>,
+      "stacked",
     );
   }
 

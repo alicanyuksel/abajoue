@@ -11,6 +11,8 @@ const CHANGED_EVENT = "history:changed";
 const LOCK_CHANGED_EVENT = "lock:changed";
 /** Same name as `SCHEME` in src-tauri/src/images.rs. */
 const IMAGE_SCHEME = "abajoue-image";
+/** Same name as `SCHEME` in src-tauri/src/icons.rs. */
+const ICON_SCHEME = "abajoue-icon";
 
 const tauriClipboard: ClipboardApi = {
   getHistory: () => invoke<ClipEntry[]>("get_history"),
@@ -18,6 +20,7 @@ const tauriClipboard: ClipboardApi = {
     listen<ClipEntry>(CAPTURED_EVENT, (event) => handler(event.payload)),
   copyEntry: (id, paste) => invoke<void>("copy_entry", { id, paste }),
   imageSrc: (entry) => convertFileSrc(String(entry.id), IMAGE_SCHEME),
+  iconSrc: (bundleId) => convertFileSrc(bundleId, ICON_SCHEME),
   onChanged: (handler) => listen(CHANGED_EVENT, () => handler()),
   getSettings: () => invoke<Settings>("get_settings"),
   setRetention: (days) => invoke<Settings>("set_retention", { days }),

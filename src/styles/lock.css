@@ -1,0 +1,111 @@
+/* ---------- Lock screen ---------- */
+
+/* Stands in for the tabs, the search and the list while the history is
+   locked: a padlock and one button, nothing from the history, not even a
+   count. It takes the room under the header and centres its content there; if
+   that is too tall (key lost, with its question) it scrolls, from the top. */
+.lock {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow-y: auto;
+  padding: 40px 18px;
+  text-align: center;
+  animation: lock-fade 160ms ease-out both;
+}
+
+/* Auto margins rather than `justify-content: center`, which would push the
+   top of a too-tall content out of reach of the scroll. */
+.lock > :first-child {
+  margin-top: auto;
+}
+
+.lock > :last-child {
+  margin-bottom: auto;
+}
+
+@keyframes lock-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.lock-icon {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  color: var(--fg);
+}
+
+.lock h2 {
+  margin: 12px 0 4px;
+  font-size: 16px;
+  font-weight: var(--weight-semibold);
+  line-height: 1.3;
+}
+
+.lock-text {
+  max-width: 280px;
+  margin: 0 0 15px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* The .btn padding and radius stay as the spec has them; only the state is added. */
+.lock .lock-button[aria-busy="true"] {
+  opacity: 0.7;
+}
+
+.lock-error {
+  max-width: 300px;
+  margin: 12px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.lock-reset {
+  margin-top: 10px;
+}
+
+/* "Start over?": the question and its two buttons, on the left like a message. */
+.lock .lock-confirm {
+  width: 100%;
+  max-width: 320px;
+  margin-top: 10px;
+  text-align: left;
+}
+
+.lock-hint {
+  display: flex;
+  gap: 14px;
+  margin: 18px 0 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.lock-hint span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Keyboard focus: an outline, never colour alone. */
+.lock-button:focus-visible,
+.lock-reset:focus-visible,
+.lock-confirm .btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lock {
+    animation: none;
+  }
+}
